@@ -9,7 +9,6 @@ import {
   Crop,
   Eye,
   FileText,
-  Film,
   Globe,
   Hash,
   Heart,
@@ -32,6 +31,7 @@ import { useToast } from '../context/ToastContext';
 import { AspectRatioType } from '../types';
 import {
   checkStorageBucketAvailable,
+  checkVercelBlobAvailable,
   formatBytes,
   formatEta,
   formatSpeed,
@@ -80,19 +80,16 @@ interface ComposerMediaItem {
   id: string;
   originalFile: File;
   originalFileName: string;
-  mediaType: 'image' | 'video';
+  mediaType: 'image';
   cropConfig: ImageCropConfig;
   aspectRatio: AspectRatioType;
   prepared: PreparedMedia | null;
   instantPreviewUrl: string | null;
   optimizing: boolean;
-  optimizingLabel?: string;
-  optimizingPercent?: number;
   published: boolean;
   uploaded?: {
     fingerprint: string;
     mediaUrl: string;
-    thumbnailUrl?: string;
   };
 }
 
@@ -151,6 +148,7 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
 
   useEffect(() => {
     unmountedRef.current = false;
+    void checkVercelBlobAvailable();
     void checkStorageBucketAvailable();
     void supportsWebPEncoding();
     return () => {
@@ -250,16 +248,7 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
         folder: 'posts',
         maxDimension: 1280,
         quality: 0.78,
-        onVideoProgress: (percent, label) => {
-          if (unmountedRef.current) return;
-          setMediaItems((prev) =>
-            prev.map((m) =>
-              m.id === itemId
-                ? { ...m, optimizingLabel: label, optimizingPercent: percent }
-                : m
-            )
-          );
-        },
+        precomputeDirectDataUrl: true,
       });
 
       if (unmountedRef.current) {
@@ -317,36 +306,8 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
       return;
     }
 
-    // Video mode: 1 video at a time cleanly
-    if (firstValidation.mediaType === 'video') {
-      const videoFile = incomingFiles[0];
-      const itemId = `media_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const newItem: ComposerMediaItem = {
-        id: itemId,
-        originalFile: videoFile,
-        originalFileName: videoFile.name,
-        mediaType: 'video',
-        cropConfig: DEFAULT_CROP_CONFIG,
-        aspectRatio: 'vertical',
-        prepared: null,
-        instantPreviewUrl: null,
-        optimizing: true,
-        published: false,
-      };
-      setMediaItems((prev) => {
-        prev.forEach(revokeItemUrls);
-        return [newItem];
-      });
-      setActiveMediaIndex(0);
-      setComposerMode('media');
-      playSound('ui-tap');
-      void processItemMedia(itemId, videoFile, DEFAULT_CROP_CONFIG);
-      return;
-    }
-
-    // Image mode: support adding up to MAX_PHOTOS_PER_BATCH photos
-    const existingImages = mediaItems.filter((m) => m.mediaType === 'image');
-    const availableSlots = MAX_PHOTOS_PER_BATCH - existingImages.length;
+    // Photo-only mode: support adding up to MAX_PHOTOS_PER_BATCH photos
+    const availableSlots = MAX_PHOTOS_PER_BATCH - mediaItems.length;
     if (availableSlots <= 0) {
       setErrorMsg(`You can attach up to ${MAX_PHOTOS_PER_BATCH} photos in one batch.`);
       return;
@@ -362,8 +323,6 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
       }
       if (check.mediaType === 'image') {
         acceptedImages.push(file);
-      } else {
-        setErrorMsg('Videos must be uploaded separately from photo batches.');
       }
     }
 
@@ -383,15 +342,8 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
     }));
 
     setMediaItems((prev) => {
-      const onlyImages = prev.filter((item) => {
-        if (item.mediaType === 'video') {
-          revokeItemUrls(item);
-          return false;
-        }
-        return true;
-      });
-      const next = [...onlyImages, ...createdItems].slice(0, MAX_PHOTOS_PER_BATCH);
-      setActiveMediaIndex(onlyImages.length);
+      const next = [...prev, ...createdItems].slice(0, MAX_PHOTOS_PER_BATCH);
+      setActiveMediaIndex(prev.length);
       return next;
     });
     setComposerMode('media');
@@ -531,7 +483,7 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
       title: 'Draft saved',
       description:
         primaryMedia && !previewDataUrl
-          ? 'Caption, hashtags, and location saved. Re-attach large media or video when publishing.'
+          ? 'Caption, hashtags, and location saved. Re-attach large photos when publishing.'
           : result.trimmedMedia
             ? 'Text saved (preview skipped due to browser storage space).'
             : 'You can restore and edit this draft anytime.',
@@ -564,11 +516,11 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
         .catch(() => {
           // Non-blocking: text fields still restore cleanly
         });
-    } else if (draft.mediaFileName) {
+    } else if (draft.mediaFileName && draft.mediaType !== 'video') {
       showToast({
         type: 'info',
         title: 'Text & tags restored',
-        description: `Re-select "${draft.mediaFileName}" if you want to attach that file.`,
+        description: `Re-select "${draft.mediaFileName}" if you want to attach that photo.`,
       });
     } else {
       showToast({ type: 'success', title: 'Draft loaded' });
@@ -590,13 +542,13 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
   const executePublish = async () => {
     if (!profile || submittingRef.current) return;
     if (anyOptimizing) {
-      setErrorMsg('Please wait a moment while your media preview finishes preparing.');
+      setErrorMsg('Please wait a moment while your photo preview finishes preparing.');
       return;
     }
 
     const readyMediaItems = composerMode === 'media' ? mediaItems.filter((m) => Boolean(m.prepared)) : [];
     if (readyMediaItems.length === 0 && !hasText) {
-      setErrorMsg('Write something or attach a photo or video to publish.');
+      setErrorMsg('Write something or attach a photo to publish.');
       return;
     }
 
@@ -645,18 +597,15 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
           readyMediaItems.length > 1 ? ` (${i + 1} of ${pendingItems.length})` : '';
 
         let mediaUrl: string;
-        let thumbnailUrl: string | undefined;
 
         if (item.uploaded?.fingerprint === prepared.fingerprint) {
           mediaUrl = item.uploaded.mediaUrl;
-          thumbnailUrl = item.uploaded.thumbnailUrl;
         } else {
-          const storageAvailable =
-            prepared.mediaType === 'image' && prepared.directDataUrl
-              ? await checkStorageBucketAvailable()
-              : true;
+          const [blobAvailable, storageAvailable] = prepared.directDataUrl
+            ? await Promise.all([checkVercelBlobAvailable(), checkStorageBucketAvailable()])
+            : [true, true];
 
-          if (!storageAvailable && prepared.directDataUrl) {
+          if (!blobAvailable && !storageAvailable && prepared.directDataUrl) {
             mediaUrl = prepared.directDataUrl;
           } else {
             setStage('uploading');
@@ -682,29 +631,14 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
               onProgress: (nextTelemetry) => setTelemetry(nextTelemetry),
             });
 
-            const thumbUpload =
-              prepared.mediaType === 'video' && prepared.thumbnailFile
-                ? startResumableUpload({
-                    file: prepared.thumbnailFile,
-                    folder: 'thumbnails',
-                    userId: profile.uid,
-                    maxAutoRetries: 1,
-                  })
-                : null;
-
             cancelActiveUploadRef.current = () => {
               mainUpload.cancel();
-              thumbUpload?.cancel();
             };
 
-            const [mainRes, thumbRes] = await Promise.all([
-              mainUpload.promise,
-              thumbUpload ? thumbUpload.promise.catch(() => null) : Promise.resolve(null),
-            ]);
+            const mainRes = await mainUpload.promise;
 
             cancelActiveUploadRef.current = null;
             mediaUrl = mainRes.downloadUrl;
-            thumbnailUrl = thumbRes?.downloadUrl;
           }
 
           setMediaItems((prev) =>
@@ -715,7 +649,6 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
                     uploaded: {
                       fingerprint: prepared.fingerprint,
                       mediaUrl,
-                      thumbnailUrl,
                     },
                   }
                 : m
@@ -728,8 +661,7 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
         await createPost({
           author: profile,
           mediaUrl,
-          thumbnailUrl,
-          mediaType: prepared.mediaType,
+          mediaType: 'image',
           aspectRatio: item.aspectRatio,
           caption: finalCaption,
           hashtags: parsedTags,
@@ -773,7 +705,7 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
   const handlePublishSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!canPublish) {
-      setErrorMsg('Write something or attach a photograph or video to publish.');
+      setErrorMsg('Write something or attach a photo to publish.');
       return;
     }
     void executePublish();
@@ -821,7 +753,7 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
             Create Post
           </h1>
           <p className="text-xs sm:text-sm text-ink-muted mt-0.5">
-            Share thoughts, photo batches (up to {MAX_PHOTOS_PER_BATCH}), or videos · Max{' '}
+            Share thoughts, photo batches (up to {MAX_PHOTOS_PER_BATCH}), or polls · Max{' '}
             {platformSettings.maxUploadSizeMB} MB
           </p>
         </div>
@@ -839,7 +771,7 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
               }`}
             >
               <ImageIcon className="w-3.5 h-3.5" />
-              <span>Photo / Video</span>
+              <span>Photo</span>
             </button>
             <button
               type="button"
@@ -1169,7 +1101,7 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
                 ref={fileInputRef}
                 type="file"
                 multiple
-                accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
+                accept="image/jpeg,image/png,image/webp,image/gif"
                 onChange={(e) => {
                   if (e.target.files?.length) {
                     handleFilesSelected(e.target.files);
@@ -1212,13 +1144,13 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
                     <Upload className="w-5 h-5" />
                   </div>
                   <p className="font-display text-base font-semibold text-ink">
-                    Drop photos or a video here
+                    Drop photos here
                   </p>
                   <p className="mt-1 text-xs text-ink-muted">
-                    Select up to {MAX_PHOTOS_PER_BATCH} photos (JPG, PNG, WebP, GIF) or 1 video (MP4, WebM, MOV)
+                    Select up to {MAX_PHOTOS_PER_BATCH} photos (JPG, PNG, WebP, GIF)
                   </p>
                   <span className="mt-4 min-h-[42px] px-5 rounded-xl text-xs font-semibold gold-gradient-btn inline-flex items-center">
-                    Choose Photos or Video
+                    Choose Photos
                   </span>
                 </div>
               ) : (
@@ -1242,34 +1174,15 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
                         <div className="py-12 px-6 flex flex-col items-center justify-center gap-3 text-center">
                           <Loader2 className="w-6 h-6 text-accent animate-spin" />
                           <p className="text-xs font-medium text-ink">
-                            {activeMedia.optimizingLabel || `Preparing ${activeMedia.originalFileName}...`}
+                            Preparing {activeMedia.originalFileName}...
                           </p>
-                          {typeof activeMedia.optimizingPercent === 'number' && (
-                            <div className="w-48 h-1.5 rounded-full bg-surface-hover overflow-hidden">
-                              <div
-                                className="h-full bg-accent transition-all duration-150"
-                                style={{ width: `${activeMedia.optimizingPercent}%` }}
-                              />
-                            </div>
-                          )}
                         </div>
                       ) : activeMedia.prepared ? (
-                        activeMedia.mediaType === 'video' ? (
-                          <video
-                            src={activeMedia.prepared.previewUrl}
-                            poster={activeMedia.prepared.thumbnailPreviewUrl}
-                            controls
-                            playsInline
-                            preload="metadata"
-                            className="w-full max-h-[420px] object-contain mx-auto"
-                          />
-                        ) : (
-                          <img
-                            src={activeMedia.prepared.previewUrl}
-                            alt="Selected media preview"
-                            className="w-full max-h-[420px] object-contain mx-auto"
-                          />
-                        )
+                        <img
+                          src={activeMedia.prepared.previewUrl}
+                          alt="Selected photo preview"
+                          className="w-full max-h-[420px] object-contain mx-auto"
+                        />
                       ) : null}
 
                       {/* Top Overlay Actions: Crop (for images) + Remove */}
@@ -1302,11 +1215,7 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
                   {activeMedia && activePrepared && (
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-ink-muted">
                       <div className="flex items-center gap-2 min-w-0">
-                        {activeMedia.mediaType === 'video' ? (
-                          <Film className="w-4 h-4 text-accent shrink-0" />
-                        ) : (
-                          <ImageIcon className="w-4 h-4 text-accent shrink-0" />
-                        )}
+                        <ImageIcon className="w-4 h-4 text-accent shrink-0" />
                         <span className="truncate font-mono tabular-nums">
                           {activeMedia.originalFileName} ·{' '}
                           {activePrepared.wasCompressed ? (
@@ -1320,11 +1229,6 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
                           ) : (
                             `${formatBytes(activePrepared.optimizedSize)} ${activePrepared.formatLabel}`
                           )}
-                          {activePrepared.mediaType === 'video' && activePrepared.durationSeconds
-                            ? ` · ${activePrepared.durationSeconds.toFixed(1)}s${
-                                activePrepared.wasTrimmed ? ' (first 10s auto-cut)' : ''
-                              }`
-                            : ''}
                         </span>
                       </div>
 
@@ -1599,7 +1503,7 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
                   <Send className="w-4 h-4" />
                   <span>
                     {anyOptimizing
-                      ? 'Preparing Media...'
+                      ? 'Preparing Photo...'
                       : stage === 'uploading'
                         ? `Uploading ${telemetry?.percent ?? 0}%`
                         : stage === 'saving'
@@ -1674,22 +1578,11 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
                   <div
                     className={`${previewAspectClass} w-full rounded-xl overflow-hidden bg-black border border-hairline`}
                   >
-                    {activeMedia.mediaType === 'video' ? (
-                      <video
-                        src={activeMedia.prepared.previewUrl}
-                        poster={activeMedia.prepared.thumbnailPreviewUrl}
-                        muted
-                        playsInline
-                        preload="metadata"
-                        className="w-full h-full object-contain"
-                      />
-                    ) : (
-                      <img
-                        src={activeMedia.prepared.previewUrl}
-                        alt="Live preview"
-                        className="w-full h-full object-cover"
-                      />
-                    )}
+                    <img
+                      src={activeMedia.prepared.previewUrl}
+                      alt="Live preview"
+                      className="w-full h-full object-cover"
+                    />
                   </div>
                   {mediaItems.length > 1 && (
                     <p className="mt-1.5 text-[11px] text-ink-subtle text-center">
@@ -1701,7 +1594,7 @@ export function CreatePostPage({ onPublished, onCancel }: CreatePostPageProps) {
 
               {!finalCaption && !activeMedia?.prepared && (
                 <div className="px-4 pb-4 text-xs text-ink-subtle">
-                  Start typing or attach media to preview your card live.
+                  Start typing or attach a photo to preview your card live.
                 </div>
               )}
 

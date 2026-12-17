@@ -8,7 +8,6 @@ import {
   MessageCircle,
   Pause,
   Play,
-  Plus,
   RefreshCw,
   Send,
   Share2,
@@ -36,7 +35,6 @@ import { Avatar } from '../components/Avatar';
 import { ReactionControl } from '../components/ReactionControl';
 import { ReactionDetailsModal } from '../components/ReactionDetailsModal';
 import { SharePostModal } from '../components/SharePostModal';
-import { ShortVideoUploadModal } from '../components/ShortVideoUploadModal';
 import { formatCount, formatRelativeTime } from '../utils/formatters';
 import { computeNextReactionState, getTopReactionsSummary } from '../utils/reactions';
 import { playSound } from '../utils/soundVfx';
@@ -116,10 +114,9 @@ export function MomentsPage({
   const [submittingComment, setSubmittingComment] = useState(false);
   const [deletingCommentId, setDeletingCommentId] = useState<string | null>(null);
 
-  const [uploadModalOpen, setUploadModalOpen] = useState(false);
-
   const saveData = useMemo(() => getSaveDataPreference(), []);
   const reducedMotion = useMemo(() => getReducedMotionPreference(), []);
+  const activeUid = profile?.uid || null;
 
   const feedRef = useRef<HTMLDivElement>(null);
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -127,6 +124,7 @@ export function MomentsPage({
   const lastDocRef = useRef<DocumentSnapshot | null>(null);
   const userPausedRef = useRef(false);
   const tapFeedbackTimerRef = useRef<number | null>(null);
+  const reactionBusyRef = useRef<Set<string>>(new Set());
 
   userPausedRef.current = userPaused;
 
@@ -149,7 +147,7 @@ export function MomentsPage({
     try {
       const [page, reactions] = await Promise.all([
         fetchVideoMomentsPage({ pageSize: 8 }),
-        profile ? getUserPostReactions(profile.uid) : Promise.resolve(new Map<string, ReactionType>()),
+        activeUid ? getUserPostReactions(activeUid) : Promise.resolve(new Map<string, ReactionType>()),
       ]);
       setVideos(page.videos);
       lastDocRef.current = page.lastDoc;
@@ -167,7 +165,7 @@ export function MomentsPage({
     } finally {
       setLoading(false);
     }
-  }, [profile, reducedMotion, showToast]);
+  }, [activeUid, reducedMotion, showToast]);
 
   useEffect(() => {
     void loadInitialMoments();
@@ -302,7 +300,7 @@ export function MomentsPage({
     if (!activeVideoEl) return;
 
     activeVideoEl.muted = muted;
-    if (userPaused || uploadModalOpen || Boolean(sharePost) || Boolean(reactionDetailsPost)) {
+    if (userPaused || Boolean(sharePost) || Boolean(reactionDetailsPost)) {
       activeVideoEl.pause();
       setIsPlaying(false);
       return;
@@ -332,7 +330,6 @@ export function MomentsPage({
     currentVideo?.id,
     muted,
     userPaused,
-    uploadModalOpen,
     sharePost,
     reactionDetailsPost,
   ]);
@@ -348,7 +345,7 @@ export function MomentsPage({
       if (document.hidden) {
         el.pause();
         setIsPlaying(false);
-      } else if (!userPausedRef.current && !uploadModalOpen) {
+      } else if (!userPausedRef.current) {
         el.play()
           .then(() => setIsPlaying(true))
           .catch(() => setIsPlaying(false));
@@ -357,7 +354,7 @@ export function MomentsPage({
 
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [currentVideo?.id, uploadModalOpen]);
+  }, [currentVideo?.id]);
 
   // Pause all videos cleanly on unmount
   useEffect(() => {
@@ -425,7 +422,7 @@ export function MomentsPage({
   // Keyboard shortcuts for desktop navigation
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (uploadModalOpen || commentsPost || sharePost || reactionDetailsPost) return;
+      if (commentsPost || sharePost || reactionDetailsPost) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -450,7 +447,6 @@ export function MomentsPage({
     safeActiveIndex,
     scrollToIndex,
     togglePlayForActive,
-    uploadModalOpen,
     commentsPost,
     sharePost,
     reactionDetailsPost,
@@ -532,6 +528,8 @@ export function MomentsPage({
       onRequireAuth();
       return;
     }
+    if (reactionBusyRef.current.has(targetPost.id)) return;
+    reactionBusyRef.current.add(targetPost.id);
     const prevReaction = userReactions.get(targetPost.id) || null;
     const prevLikesCount = targetPost.likesCount;
     const prevReactionCounts = targetPost.reactionCounts;
@@ -574,13 +572,6 @@ export function MomentsPage({
             : v
         )
       );
-      if (committed.legacyNotice) {
-        showToast({
-          type: 'info',
-          title: 'Reaction saved as Like',
-          description: committed.legacyNotice,
-        });
-      }
     } catch (err) {
       setUserReactions((prev) => {
         const next = new Map(prev);
@@ -600,6 +591,8 @@ export function MomentsPage({
         title: 'Could not update reaction',
         description: formatUserFriendlyError(err, 'Please try again.'),
       });
+    } finally {
+      reactionBusyRef.current.delete(targetPost.id);
     }
   };
 
@@ -673,26 +666,6 @@ export function MomentsPage({
     } finally {
       setDeletingCommentId(null);
     }
-  };
-
-  const handleOpenUpload = () => {
-    if (!profile) {
-      onRequireAuth();
-      return;
-    }
-    setUploadModalOpen(true);
-  };
-
-  const handleShortPublished = (createdPost: Post) => {
-    setVideos((prev) => [createdPost, ...prev.filter((v) => v.id !== createdPost.id)]);
-    if (tab === 'following') {
-      setTab('for-you');
-    }
-    setActiveIndex(0);
-    setUserPaused(false);
-    window.setTimeout(() => {
-      feedRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-    }, 60);
   };
 
   if (loading) {
@@ -773,15 +746,6 @@ export function MomentsPage({
           >
             <RefreshCw className="w-4 h-4" />
           </button>
-
-          <button
-            type="button"
-            onClick={handleOpenUpload}
-            className="gold-gradient-btn min-h-[42px] px-3.5 sm:px-4 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 shadow-sm"
-          >
-            <Plus className="w-4 h-4 stroke-[2.5]" />
-            <span>Upload Short</span>
-          </button>
         </div>
       </div>
 
@@ -826,16 +790,15 @@ export function MomentsPage({
             <>
               <h1 className="font-display text-xl font-bold text-ink">No Short Videos Yet</h1>
               <p className="text-xs sm:text-sm text-ink-muted leading-relaxed">
-                Share a 10-second clip from your hostel rooftop, chai stall, or study session.
-                Longer videos are automatically trimmed to their first 10 seconds.
+                Video uploads are currently disabled. Existing short videos will appear here when
+                available.
               </p>
               <button
                 type="button"
-                onClick={handleOpenUpload}
+                onClick={onNavigateCreate}
                 className="gold-gradient-btn min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-2"
               >
-                <Plus className="w-4 h-4" />
-                <span>Upload First 10s Short</span>
+                <span>Create Photo Post</span>
               </button>
             </>
           )}
@@ -1427,14 +1390,6 @@ export function MomentsPage({
           onClose={() => setSharePost(null)}
         />
       )}
-
-      {/* In-Section Short Video Upload Modal */}
-      <ShortVideoUploadModal
-        open={uploadModalOpen}
-        onClose={() => setUploadModalOpen(false)}
-        onPublished={handleShortPublished}
-        onOpenFullStudio={onNavigateCreate}
-      />
     </div>
   );
 }

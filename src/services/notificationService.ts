@@ -20,7 +20,11 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
-import { handleFirestoreError, OperationType } from '../lib/firestoreError';
+import {
+  handleFirestoreError,
+  isPermissionDeniedError,
+  OperationType,
+} from '../lib/firestoreError';
 import {
   FriendRequest,
   NotificationItem,
@@ -28,6 +32,33 @@ import {
   NotificationType,
   UserProfile,
 } from '../types';
+import { sanitizeUsername } from '../utils/formatters';
+
+export function getTimestampMillisDesc(ts?: { toMillis?: () => number } | null): number {
+  return ts && typeof ts.toMillis === 'function' ? ts.toMillis() : Number.MAX_SAFE_INTEGER;
+}
+
+function isMissingIndexError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === 'failed-precondition' || code === 'firestore/failed-precondition') {
+    return true;
+  }
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return msg.includes('requires an index') || msg.includes('failed-precondition');
+}
+
+function sanitizeNotificationActor(actor: UserProfile): {
+  actorUsername: string;
+  actorName: string;
+  actorAvatarUrl: string;
+} {
+  const cleaned = sanitizeUsername(actor.username || actor.fullName || 'member');
+  const actorUsername = cleaned.length >= 3 ? cleaned : 'member';
+  const actorName = (actor.fullName || '').trim().slice(0, 64) || actorUsername;
+  const actorAvatarUrl = (actor.avatarUrl || '').slice(0, 32768);
+  return { actorUsername, actorName, actorAvatarUrl };
+}
 
 export type CanonicalNotificationType =
   | 'NEW_MESSAGE'
@@ -190,14 +221,16 @@ export function buildNotificationPayload(
       relatedRequestId: input.relatedRequestId,
     });
 
+  const { actorUsername, actorName, actorAvatarUrl } = sanitizeNotificationActor(input.actor);
+
   return {
     id: notificationId,
     recipientId: input.recipientId,
     actorId: input.actor.uid,
     senderId: input.actor.uid,
-    actorUsername: (input.actor.username || 'member').slice(0, 24),
-    actorName: (input.actor.fullName || 'Hostel Member').slice(0, 64),
-    actorAvatarUrl: (input.actor.avatarUrl || '').slice(0, 32768),
+    actorUsername,
+    actorName,
+    actorAvatarUrl,
     type: input.type,
     ...(input.title ? { title: input.title.trim().slice(0, 120) } : {}),
     body: cleanBody,
@@ -210,6 +243,53 @@ export function buildNotificationPayload(
     ...(input.relatedMessageId ? { relatedMessageId: input.relatedMessageId.slice(0, 128) } : {}),
     ...(input.relatedRequestId ? { relatedRequestId: input.relatedRequestId.slice(0, 128) } : {}),
     actionUrl: actionUrl.slice(0, 256),
+    message: cleanMessage,
+    isRead: false,
+    createdAt: serverTimestamp(),
+  };
+}
+
+export function buildLegacyNotificationPayload(
+  notificationId: string,
+  input: CreateAppNotificationInput
+): Record<string, unknown> | null {
+  let legacyType: 'like' | 'comment' | 'follow' | 'mention' | 'system' | null = null;
+  switch (input.type) {
+    case 'POST_LIKE':
+      legacyType = 'like';
+      break;
+    case 'POST_COMMENT':
+    case 'COMMENT_REPLY':
+      legacyType = 'comment';
+      break;
+    case 'NEW_FOLLOWER':
+    case 'FRIEND_REQUEST':
+    case 'FRIEND_REQUEST_ACCEPTED':
+      legacyType = 'follow';
+      break;
+    case 'USER_MENTION':
+      legacyType = 'mention';
+      break;
+    case 'IMPORTANT_APP_ANNOUNCEMENT':
+      legacyType = 'system';
+      break;
+    case 'NEW_MESSAGE':
+      return null;
+  }
+
+  const { actorUsername, actorName, actorAvatarUrl } = sanitizeNotificationActor(input.actor);
+  const postId = (input.relatedPostId || input.postId || '').slice(0, 128);
+  const cleanMessage = input.message.trim().slice(0, 280);
+
+  return {
+    id: notificationId,
+    recipientId: input.recipientId,
+    actorId: input.actor.uid,
+    actorUsername,
+    actorName,
+    actorAvatarUrl,
+    type: legacyType,
+    postId,
     message: cleanMessage,
     isRead: false,
     createdAt: serverTimestamp(),
@@ -230,6 +310,18 @@ export async function createAppNotification(input: CreateAppNotificationInput): 
   try {
     await setDoc(notifRef, payload);
   } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      const legacyPayload = buildLegacyNotificationPayload(notifRef.id, input);
+      if (legacyPayload) {
+        try {
+          await setDoc(notifRef, legacyPayload);
+          return;
+        } catch (legacyError) {
+          if (input.dedupeKey) sessionDedupeCache.delete(input.dedupeKey);
+          throw legacyError;
+        }
+      }
+    }
     if (input.dedupeKey) {
       sessionDedupeCache.delete(input.dedupeKey);
     }
@@ -243,27 +335,77 @@ export function shouldSkipDedupeKey(dedupeKey: string): boolean {
   return false;
 }
 
+export function clearDedupeKey(dedupeKey: string): void {
+  sessionDedupeCache.delete(dedupeKey);
+}
+
 export function subscribeNotificationsFeed(
   uid: string,
   pageLimit: number,
-  callback: (items: NotificationItem[], lastDoc: DocumentSnapshot | null) => void,
+  callback: (items: NotificationItem[], lastDoc: DocumentSnapshot | null, isOrdered?: boolean) => void,
   onError?: (error: unknown) => void
 ): Unsubscribe {
   const safeLimit = Math.max(20, Math.min(250, pageLimit));
-  const q = query(collection(db, 'notifications'), where('recipientId', '==', uid), limit(safeLimit));
-  return onSnapshot(
-    q,
+  let disposed = false;
+  let activeUnsub: Unsubscribe | null = null;
+
+  const attachFallback = () => {
+    if (disposed) return;
+    const fallbackQuery = query(
+      collection(db, 'notifications'),
+      where('recipientId', '==', uid),
+      limit(250)
+    );
+    activeUnsub = onSnapshot(
+      fallbackQuery,
+      (snapshot) => {
+        if (disposed) return;
+        const items = snapshot.docs.map((d) => d.data() as NotificationItem);
+        items.sort((a, b) => getTimestampMillisDesc(b.createdAt) - getTimestampMillisDesc(a.createdAt));
+        callback(items, null, false);
+      },
+      (error) => {
+        if (disposed) return;
+        if (onError) onError(error);
+        else console.error('Firestore listener error (notifications fallback):', error);
+      }
+    );
+  };
+
+  const orderedQuery = query(
+    collection(db, 'notifications'),
+    where('recipientId', '==', uid),
+    orderBy('createdAt', 'desc'),
+    limit(safeLimit)
+  );
+
+  activeUnsub = onSnapshot(
+    orderedQuery,
     (snapshot) => {
+      if (disposed) return;
       const items = snapshot.docs.map((d) => d.data() as NotificationItem);
-      items.sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+      items.sort((a, b) => getTimestampMillisDesc(b.createdAt) - getTimestampMillisDesc(a.createdAt));
       const lastDoc = snapshot.docs.length > 0 ? snapshot.docs[snapshot.docs.length - 1] : null;
-      callback(items, lastDoc);
+      callback(items, lastDoc, true);
     },
     (error) => {
+      if (disposed) return;
+      if (isMissingIndexError(error)) {
+        activeUnsub?.();
+        activeUnsub = null;
+        attachFallback();
+        return;
+      }
       if (onError) onError(error);
-      else handleFirestoreError(error, OperationType.LIST, 'notifications');
+      else console.error('Firestore listener error (notifications):', error);
     }
   );
+
+  return () => {
+    disposed = true;
+    activeUnsub?.();
+    activeUnsub = null;
+  };
 }
 
 export async function fetchNotificationsPage(
@@ -299,7 +441,7 @@ export async function fetchNotificationsPage(
     );
     const sorted = fallbackSnap.docs
       .map((d) => d.data() as NotificationItem)
-      .sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+      .sort((a, b) => getTimestampMillisDesc(b.createdAt) - getTimestampMillisDesc(a.createdAt));
     return {
       items: sorted,
       lastDoc: null,
@@ -322,11 +464,22 @@ export async function markAllNotificationsRead(items: NotificationItem[]): Promi
   try {
     const chunkSize = 400;
     for (let i = 0; i < unread.length; i += chunkSize) {
+      const slice = unread.slice(i, i + chunkSize);
       const batch = writeBatch(db);
-      for (const item of unread.slice(i, i + chunkSize)) {
+      for (const item of slice) {
         batch.update(doc(db, 'notifications', item.id), { isRead: true });
       }
-      await batch.commit();
+      try {
+        await batch.commit();
+      } catch (chunkErr) {
+        if (isPermissionDeniedError(chunkErr)) {
+          await Promise.allSettled(
+            slice.map((item) => updateDoc(doc(db, 'notifications', item.id), { isRead: true }))
+          );
+        } else {
+          throw chunkErr;
+        }
+      }
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, 'notifications');
@@ -402,10 +555,10 @@ export async function sendAdminAnnouncement(params: {
 
     const chunkSize = 400;
     for (let i = 0; i < recipients.length; i += chunkSize) {
-      const batch = writeBatch(db);
-      for (const recipient of recipients.slice(i, i + chunkSize)) {
+      const slice = recipients.slice(i, i + chunkSize);
+      const entries = slice.map((recipient) => {
         const notifRef = doc(collection(db, 'notifications'));
-        const payload = buildNotificationPayload(notifRef.id, {
+        const input: CreateAppNotificationInput = {
           recipientId: recipient.uid,
           actor: appActor,
           type: 'IMPORTANT_APP_ANNOUNCEMENT',
@@ -413,10 +566,27 @@ export async function sendAdminAnnouncement(params: {
           body: cleanBody,
           message: `${cleanTitle}: ${cleanBody}`.slice(0, 280),
           actionUrl: '/?view=notifications',
-        });
-        batch.set(notifRef, payload);
+        };
+        return { notifRef, input };
+      });
+      const batch = writeBatch(db);
+      for (const { notifRef, input } of entries) {
+        batch.set(notifRef, buildNotificationPayload(notifRef.id, input));
       }
-      await batch.commit();
+      try {
+        await batch.commit();
+      } catch (chunkErr) {
+        if (isPermissionDeniedError(chunkErr)) {
+          const legacyBatch = writeBatch(db);
+          for (const { notifRef, input } of entries) {
+            const legacyPayload = buildLegacyNotificationPayload(notifRef.id, input);
+            if (legacyPayload) legacyBatch.set(notifRef, legacyPayload);
+          }
+          await legacyBatch.commit();
+        } else {
+          throw chunkErr;
+        }
+      }
     }
 
     return recipients.length;
@@ -566,7 +736,7 @@ export function subscribeAllFriendRequests(
     (snapshot) => {
       const all = snapshot.docs
         .map((d) => d.data() as FriendRequest)
-        .sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+        .sort((a, b) => getTimestampMillisDesc(b.createdAt) - getTimestampMillisDesc(a.createdAt));
       callback(all);
     },
     () => {
@@ -633,28 +803,27 @@ export async function sendFriendRequest(
     });
   }
 
-  const notifRef = doc(collection(db, 'notifications'));
-  batch.set(
-    notifRef,
-    buildNotificationPayload(notifRef.id, {
-      recipientId: recipient.uid,
-      actor: sender,
-      type: 'FRIEND_REQUEST',
-      title: 'New Friend Request',
-      body: `${sender.fullName} sent you a friend request.`,
-      message: `sent you a friend request.`,
-      relatedRequestId: requestId,
-      actionUrl: `/?view=notifications&tab=requests&requestId=${encodeURIComponent(requestId)}&uid=${encodeURIComponent(sender.uid)}`,
-    })
-  );
-
   try {
     await batch.commit();
-    const fresh = await getDoc(reqRef);
-    return fresh.data() as FriendRequest;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `friendRequests/${requestId}`);
   }
+
+  void createAppNotification({
+    recipientId: recipient.uid,
+    actor: sender,
+    type: 'FRIEND_REQUEST',
+    title: 'New Friend Request',
+    body: `${sender.fullName} sent you a friend request.`,
+    message: `sent you a friend request.`,
+    relatedRequestId: requestId,
+    actionUrl: `/?view=notifications&tab=requests&requestId=${encodeURIComponent(requestId)}&uid=${encodeURIComponent(sender.uid)}`,
+  }).catch((err) => {
+    console.warn('Friend request notification skipped:', err);
+  });
+
+  const fresh = await getDoc(reqRef);
+  return fresh.data() as FriendRequest;
 }
 
 export async function respondToFriendRequest(
@@ -673,27 +842,25 @@ export async function respondToFriendRequest(
     updatedAt: serverTimestamp(),
   });
 
-  if (decision === 'accepted') {
-    const notifRef = doc(collection(db, 'notifications'));
-    batch.set(
-      notifRef,
-      buildNotificationPayload(notifRef.id, {
-        recipientId: request.senderId,
-        actor,
-        type: 'FRIEND_REQUEST_ACCEPTED',
-        title: 'Friend Request Accepted',
-        body: `${actor.fullName} accepted your friend request.`,
-        message: `accepted your friend request.`,
-        relatedRequestId: request.id,
-        actionUrl: `/?view=profile&uid=${encodeURIComponent(actor.uid)}`,
-      })
-    );
-  }
-
   try {
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `friendRequests/${request.id}`);
+  }
+
+  if (decision === 'accepted') {
+    void createAppNotification({
+      recipientId: request.senderId,
+      actor,
+      type: 'FRIEND_REQUEST_ACCEPTED',
+      title: 'Friend Request Accepted',
+      body: `${actor.fullName} accepted your friend request.`,
+      message: `accepted your friend request.`,
+      relatedRequestId: request.id,
+      actionUrl: `/?view=profile&uid=${encodeURIComponent(actor.uid)}`,
+    }).catch((err) => {
+      console.warn('Friend request accepted notification skipped:', err);
+    });
   }
 }
 

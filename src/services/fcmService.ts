@@ -2,6 +2,7 @@ import { FirebaseMessaging, Importance, Visibility } from '@capacitor-firebase/m
 import { deleteDoc, doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { getMessaging, getToken, isSupported, MessagePayload, onMessage } from 'firebase/messaging';
 import { app, db } from '../lib/firebase';
+import { isPermissionDeniedError } from '../lib/firestoreError';
 import { isAndroidNative, isNativePlatform } from '../lib/nativePlatform';
 import { FcmTokenRecord } from '../types';
 
@@ -317,7 +318,18 @@ export async function registerFcmTokenForUser(
         };
       }
 
-      await upsertFcmTokenRecord(uid, token);
+      try {
+        await upsertFcmTokenRecord(uid, token);
+      } catch (saveErr) {
+        if (isPermissionDeniedError(saveErr)) {
+          return {
+            ok: false,
+            reason:
+              'Could not save this Android device token due to Firestore permissions. Publish the updated firestore.rules (allowing android-app tokens) to hostelify-ddc5a.',
+          };
+        }
+        throw saveErr;
+      }
       return { ok: true, token };
     }
 
@@ -401,7 +413,18 @@ export async function registerFcmTokenForUser(
       return { ok: false, reason: 'Could not retrieve a device push token.' };
     }
 
-    await upsertFcmTokenRecord(uid, token);
+    try {
+      await upsertFcmTokenRecord(uid, token);
+    } catch (saveErr) {
+      if (isPermissionDeniedError(saveErr)) {
+        return {
+          ok: false,
+          reason:
+            'Could not save your push token due to Firestore permissions. Publish the updated firestore.rules to hostelify-ddc5a and try again.',
+        };
+      }
+      throw saveErr;
+    }
     return { ok: true, token };
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : 'Unable to register device for push alerts.';
@@ -484,7 +507,9 @@ export async function subscribeForegroundPushMessages(
         if (uidForTokenRefresh) {
           const tokenHandle = await FirebaseMessaging.addListener('tokenReceived', (event) => {
             if (disposed || !event.token) return;
-            void upsertFcmTokenRecord(uidForTokenRefresh, event.token).catch(() => {});
+            void upsertFcmTokenRecord(uidForTokenRefresh, event.token).catch((err) => {
+              console.warn('Failed to refresh Android FCM token record:', err);
+            });
           });
           if (disposed) {
             void tokenHandle.remove();

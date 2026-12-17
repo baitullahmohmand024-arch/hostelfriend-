@@ -77,9 +77,19 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
+  let blobTokenRejected = false;
+  const isBlobAuthError = (message: string): boolean =>
+    /access denied|valid token|no token|unauthorized|forbidden|suspended/i.test(message);
+  const getConfiguredBlobToken = (): string | null => {
+    if (blobTokenRejected) return null;
+    const token = (process.env.BLOB_READ_WRITE_TOKEN || '').trim();
+    if (!token.startsWith('vercel_blob_') || token.length < 24) return null;
+    return token;
+  };
+
   const handleStatus = (_req: Request, res: Response) => {
     res.json({
-      configured: Boolean(process.env.BLOB_READ_WRITE_TOKEN),
+      configured: Boolean(getConfiguredBlobToken()),
     });
   };
 
@@ -194,7 +204,8 @@ async function startServer() {
     '/api/avatar/upload',
     express.raw({ type: '*/*', limit: '5mb' }),
     async (req: Request, res: Response) => {
-      if (!process.env.BLOB_READ_WRITE_TOKEN) {
+      const blobToken = getConfiguredBlobToken();
+      if (!blobToken) {
         res.status(503).json({
           error: 'Vercel Blob storage token (BLOB_READ_WRITE_TOKEN) is not configured.',
           code: 'BLOB_NOT_CONFIGURED',
@@ -224,10 +235,19 @@ async function startServer() {
           access: 'public',
           addRandomSuffix: true,
           contentType,
+          token: blobToken,
         });
         res.json(blob);
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Avatar upload failed.';
+        if (isBlobAuthError(message)) {
+          blobTokenRejected = true;
+          res.status(503).json({
+            error: 'Vercel Blob storage is unavailable due to an invalid or unauthorized token.',
+            code: 'BLOB_ACCESS_DENIED',
+          });
+          return;
+        }
         res.status(500).json({ error: message });
       }
     }
@@ -237,7 +257,8 @@ async function startServer() {
     '/api/upload',
     express.raw({ type: '*/*', limit: '50mb' }),
     async (req: Request, res: Response) => {
-      if (!process.env.BLOB_READ_WRITE_TOKEN) {
+      const blobToken = getConfiguredBlobToken();
+      if (!blobToken) {
         res.status(503).json({
           error: 'Vercel Blob storage token (BLOB_READ_WRITE_TOKEN) is not configured.',
           code: 'BLOB_NOT_CONFIGURED',
@@ -258,10 +279,19 @@ async function startServer() {
           access: 'public',
           addRandomSuffix: true,
           contentType,
+          token: blobToken,
         });
         res.json(blob);
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Vercel Blob upload failed.';
+        if (isBlobAuthError(message)) {
+          blobTokenRejected = true;
+          res.status(503).json({
+            error: 'Vercel Blob storage is unavailable due to an invalid or unauthorized token.',
+            code: 'BLOB_ACCESS_DENIED',
+          });
+          return;
+        }
         res.status(500).json({ error: message });
       }
     }

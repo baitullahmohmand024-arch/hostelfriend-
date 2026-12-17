@@ -213,6 +213,7 @@ export function ProfilePage({
 
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const loadSeqRef = useRef(0);
+  const reactionBusyRef = useRef<Set<string>>(new Set());
 
   const isBlocked = Boolean(privateSettings?.blockedUserIds.includes(targetUserId));
 
@@ -661,6 +662,8 @@ export function ProfilePage({
       onRequireAuth();
       return;
     }
+    if (reactionBusyRef.current.has(post.id)) return;
+    reactionBusyRef.current.add(post.id);
     const prevReaction = userReactions.get(post.id) || null;
     const prevLikesCount = post.likesCount;
     const prevReactionCounts = post.reactionCounts;
@@ -705,13 +708,6 @@ export function ProfilePage({
         );
       setPosts(applyCommitted);
       setSavedPosts(applyCommitted);
-      if (committed.legacyNotice) {
-        showToast({
-          type: 'info',
-          title: 'Reaction saved as Like',
-          description: committed.legacyNotice,
-        });
-      }
     } catch (err) {
       setUserReactions((prev) => {
         const next = new Map(prev);
@@ -732,6 +728,8 @@ export function ProfilePage({
         title: 'Could not update reaction',
         description: formatUserFriendlyError(err, 'Please try again.'),
       });
+    } finally {
+      reactionBusyRef.current.delete(post.id);
     }
   };
 
@@ -1341,7 +1339,7 @@ export function ProfilePage({
             <p className="font-display text-base font-semibold text-ink">No posts yet</p>
             <p className="mt-1 text-xs text-ink-muted">
               {isOwnProfile
-                ? 'Share a photo, video, or hostel update with your campus friends.'
+                ? 'Share a photo or hostel update with your campus friends.'
                 : `Posts shared by @${member.username} will appear here.`}
             </p>
           </div>

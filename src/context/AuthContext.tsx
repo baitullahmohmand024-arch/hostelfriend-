@@ -34,11 +34,14 @@ import {
   subscribeFollowingIds,
 } from '../services/userService';
 import { fetchPlatformSettings, subscribeConversations } from '../services/socialService';
+import { formatUserFriendlyError } from '../lib/firestoreError';
 import {
   fetchNotificationsPage,
   getDefaultNotificationPreferences,
   getOrInitNotificationPreferences,
+  getTimestampMillisDesc,
   isNotificationEnabledForPreferences,
+  normalizeNotificationType,
   subscribeAllFriendRequests,
   subscribeNotificationsFeed,
   updateNotificationPreferences,
@@ -167,10 +170,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [unreadMessages, setUnreadMessages] = useState(0);
 
   const seenNotifIdsRef = useRef<Set<string>>(new Set());
+  const toastedNotifIdsRef = useRef<Set<string>>(new Set());
   const notifInitializedRef = useRef(false);
   const prevUnreadMsgsRef = useRef<number | null>(null);
   const prefsRef = useRef<NotificationPreferences | null>(null);
   prefsRef.current = notificationPreferences;
+  const activeUid = firebaseUser?.uid || null;
+  const hasProfile = Boolean(profile);
 
   const [pendingDraft, setPendingDraft] = useState<PendingOnboardingDraft | null>(() => {
     try {
@@ -269,8 +275,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // Real-time shared notification, friend request, and unread message listeners
   useEffect(() => {
-    if (!authReady || !firebaseUser || !profile) {
+    if (!authReady || !activeUid || !hasProfile) {
       seenNotifIdsRef.current.clear();
+      toastedNotifIdsRef.current.clear();
       notifInitializedRef.current = false;
       prevUnreadMsgsRef.current = null;
       setRealtimeNotifications([]);
@@ -283,6 +290,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     seenNotifIdsRef.current.clear();
+    toastedNotifIdsRef.current.clear();
     notifInitializedRef.current = false;
     prevUnreadMsgsRef.current = null;
     setNotificationsLoading(true);
@@ -290,12 +298,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     const PAGE_SIZE = 60;
     const unsubNotifs = subscribeNotificationsFeed(
-      firebaseUser.uid,
+      activeUid,
       PAGE_SIZE,
-      (items, lastDoc) => {
+      (items, lastDoc, isOrdered) => {
         setRealtimeNotifications(items);
         setNotificationsLastDoc(lastDoc);
-        setHasMoreNotifications(items.length >= PAGE_SIZE);
+        setHasMoreNotifications(isOrdered !== false && items.length >= PAGE_SIZE);
         setNotificationsLoading(false);
         setNotificationsError(null);
 
@@ -315,28 +323,51 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         if (newUnread.length > 0) {
           playSound('notification');
+          const toToast = newUnread.filter((n) => !toastedNotifIdsRef.current.has(n.id));
+          newUnread.forEach((n) => toastedNotifIdsRef.current.add(n.id));
+          if (toastedNotifIdsRef.current.size > 500) {
+            toastedNotifIdsRef.current.clear();
+            newUnread.forEach((n) => toastedNotifIdsRef.current.add(n.id));
+          }
+          if (toToast.length > 0) {
+            const newest = toToast[0];
+            const canonical = normalizeNotificationType(newest.type);
+            const title =
+              canonical === 'IMPORTANT_APP_ANNOUNCEMENT'
+                ? newest.title || 'Hostel Friend'
+                : newest.actorName || newest.title || 'Hostel Friend';
+            const rawBody = newest.body || newest.message || '';
+            const description =
+              toToast.length > 1
+                ? `${rawBody || 'New notification'} (+${toToast.length - 1} more)`
+                : rawBody;
+            showToast({
+              type: 'info',
+              title,
+              description: description || undefined,
+            });
+          }
         }
       },
-      () => {
+      (err) => {
         setNotificationsLoading(false);
-        setNotificationsError('Unable to load notifications right now.');
+        setNotificationsError(
+          formatUserFriendlyError(err, 'Unable to load notifications right now.')
+        );
       }
     );
 
-    const unsubFriendRequests = subscribeAllFriendRequests(
-      firebaseUser.uid,
-      (requests) => {
-        setFriendRequests(requests);
-      }
-    );
+    const unsubFriendRequests = subscribeAllFriendRequests(activeUid, (requests) => {
+      setFriendRequests(requests);
+    });
 
-    const unsubFollowing = subscribeFollowingIds(firebaseUser.uid, (ids) => {
+    const unsubFollowing = subscribeFollowingIds(activeUid, (ids) => {
       setFollowingIds(new Set(ids));
     });
 
-    const unsubConvs = subscribeConversations(firebaseUser.uid, (convs) => {
+    const unsubConvs = subscribeConversations(activeUid, (convs) => {
       const totalUnread = convs.reduce((acc, c) => {
-        const isA = c.participantAId === firebaseUser.uid;
+        const isA = c.participantAId === activeUid;
         return acc + (isA ? c.unreadByA : c.unreadByB);
       }, 0);
       setUnreadMessages(totalUnread);
@@ -353,16 +384,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       unsubFollowing();
       unsubConvs();
     };
-  }, [authReady, firebaseUser, profile, notifRefreshTick]);
+  }, [authReady, activeUid, hasProfile, notifRefreshTick, showToast]);
 
   // Register device FCM token & listen for foreground push payloads
   useEffect(() => {
-    if (!authReady || !firebaseUser || !profile) return;
+    if (!authReady || !activeUid || !hasProfile) return;
 
     const syncTokenIfReady = async () => {
       const permission = await getNotificationPermissionState();
       if (permission === 'granted' && prefsRef.current?.pushEnabled === true) {
-        void registerFcmTokenForUser(firebaseUser.uid, false);
+        void registerFcmTokenForUser(activeUid, false);
       }
     };
 
@@ -383,6 +414,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     void subscribeForegroundPushMessages(
       (payload) => {
         if (!active) return;
+        const notifId = payload.data?.notificationId;
+        if (notifId) {
+          if (toastedNotifIdsRef.current.has(notifId)) return;
+          toastedNotifIdsRef.current.add(notifId);
+        }
         const notifType = payload.data?.type;
         if (
           notifType &&
@@ -401,7 +437,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           description: description || undefined,
         });
       },
-      firebaseUser.uid
+      activeUid
     ).then((unsub) => {
       if (active) {
         unsubFcm = unsub;
@@ -415,7 +451,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       swContainer?.removeEventListener?.('controllerchange', onControllerChange);
       unsubFcm();
     };
-  }, [authReady, firebaseUser, profile, notificationPreferences?.pushEnabled, showToast]);
+  }, [authReady, activeUid, hasProfile, notificationPreferences?.pushEnabled, showToast]);
 
   const notifications = useMemo(() => {
     const mergedMap = new Map<string, NotificationItem>();
@@ -428,15 +464,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }
     return Array.from(mergedMap.values()).sort(
-      (a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0)
+      (a, b) => getTimestampMillisDesc(b.createdAt) - getTimestampMillisDesc(a.createdAt)
     );
   }, [realtimeNotifications, olderNotifications]);
 
   const incomingFriendRequests = useMemo(() => {
-    const uid = firebaseUser?.uid;
-    if (!uid) return [];
-    return friendRequests.filter((r) => r.recipientId === uid && r.status === 'pending');
-  }, [friendRequests, firebaseUser?.uid]);
+    if (!activeUid) return [];
+    return friendRequests.filter((r) => r.recipientId === activeUid && r.status === 'pending');
+  }, [friendRequests, activeUid]);
 
   const unreadNotifications = useMemo(() => {
     return notifications.filter(
@@ -445,17 +480,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [notifications, notificationPreferences]);
 
   const loadMoreNotifications = useCallback(async () => {
-    if (!firebaseUser || !notificationsLastDoc || loadingMoreNotifications) return;
+    if (!activeUid || !notificationsLastDoc || loadingMoreNotifications) return;
     setLoadingMoreNotifications(true);
     try {
-      const page = await fetchNotificationsPage(firebaseUser.uid, notificationsLastDoc, 40);
+      const page = await fetchNotificationsPage(activeUid, notificationsLastDoc, 40);
       setOlderNotifications((prev) => [...prev, ...page.items]);
       setNotificationsLastDoc(page.lastDoc);
       setHasMoreNotifications(page.hasMore);
+    } catch (err) {
+      showToast({
+        type: 'error',
+        title: 'Could not load earlier notifications',
+        description: formatUserFriendlyError(err),
+      });
     } finally {
       setLoadingMoreNotifications(false);
     }
-  }, [firebaseUser, notificationsLastDoc, loadingMoreNotifications]);
+  }, [activeUid, notificationsLastDoc, loadingMoreNotifications, showToast]);
 
   const refreshNotifications = useCallback(() => {
     setOlderNotifications([]);

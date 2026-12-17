@@ -22,7 +22,7 @@ import { db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreError';
 import { UserPrivateSettings, UserProfile } from '../types';
 import { sanitizeUsername } from '../utils/formatters';
-import { buildNotificationPayload, shouldSkipDedupeKey } from './notificationService';
+import { createAppNotification } from './notificationService';
 
 export async function checkUsernameAvailable(username: string): Promise<boolean> {
   const clean = sanitizeUsername(username).toLowerCase();
@@ -311,26 +311,25 @@ export async function followUser(
     updatedAt: serverTimestamp(),
   });
 
-  if (!options?.skipNotification && !shouldSkipDedupeKey(`follow:${actor.uid}:${targetUid}`)) {
-    const notifRef = doc(collection(db, 'notifications'));
-    batch.set(
-      notifRef,
-      buildNotificationPayload(notifRef.id, {
-        recipientId: targetUid,
-        actor,
-        type: 'NEW_FOLLOWER',
-        title: 'New Follower',
-        body: `${actor.fullName} started following you.`,
-        message: 'started following you.',
-        actionUrl: `/?view=profile&uid=${encodeURIComponent(actor.uid)}`,
-      })
-    );
-  }
-
   try {
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `follows/${followId}`);
+  }
+
+  if (!options?.skipNotification) {
+    void createAppNotification({
+      recipientId: targetUid,
+      actor,
+      type: 'NEW_FOLLOWER',
+      title: 'New Follower',
+      body: `${actor.fullName} started following you.`,
+      message: 'started following you.',
+      actionUrl: `/?view=profile&uid=${encodeURIComponent(actor.uid)}`,
+      dedupeKey: `follow:${actor.uid}:${targetUid}`,
+    }).catch((err) => {
+      console.warn('Follow notification skipped:', err);
+    });
   }
 }
 

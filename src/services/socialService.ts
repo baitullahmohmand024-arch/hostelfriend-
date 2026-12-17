@@ -33,19 +33,27 @@ import {
   markNotificationRead as markNotifRead,
 } from './notificationService';
 
+function getPendingSafeMillis(ts?: { toMillis?: () => number } | null): number {
+  return ts && typeof ts.toMillis === 'function' ? ts.toMillis() : Number.MAX_SAFE_INTEGER;
+}
+
 export function subscribeNotifications(
   uid: string,
-  callback: (items: NotificationItem[]) => void
+  callback: (items: NotificationItem[]) => void,
+  onError?: (error: unknown) => void
 ): Unsubscribe {
   const q = query(collection(db, 'notifications'), where('recipientId', '==', uid), limit(80));
   return onSnapshot(
     q,
     (snapshot) => {
       const items = snapshot.docs.map((d) => d.data() as NotificationItem);
-      items.sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+      items.sort((a, b) => getPendingSafeMillis(b.createdAt) - getPendingSafeMillis(a.createdAt));
       callback(items);
     },
-    (error) => handleFirestoreError(error, OperationType.LIST, 'notifications')
+    (error) => {
+      console.error('Firestore listener error (notifications):', error);
+      onError?.(error);
+    }
   );
 }
 
@@ -54,17 +62,23 @@ export const markAllNotificationsRead = markAllNotifsRead;
 
 export function subscribeConversations(
   uid: string,
-  callback: (items: Conversation[]) => void
+  callback: (items: Conversation[]) => void,
+  onError?: (error: unknown) => void
 ): Unsubscribe {
   const q = query(collection(db, 'conversations'), where('participantIds', 'array-contains', uid));
   return onSnapshot(
     q,
     (snapshot) => {
       const items = snapshot.docs.map((d) => d.data() as Conversation);
-      items.sort((a, b) => (b.lastMessageAt?.toMillis() || 0) - (a.lastMessageAt?.toMillis() || 0));
+      items.sort(
+        (a, b) => getPendingSafeMillis(b.lastMessageAt) - getPendingSafeMillis(a.lastMessageAt)
+      );
       callback(items);
     },
-    (error) => handleFirestoreError(error, OperationType.LIST, 'conversations')
+    (error) => {
+      console.error('Firestore listener error (conversations):', error);
+      onError?.(error);
+    }
   );
 }
 
@@ -113,7 +127,8 @@ export async function getOrCreateConversation(
 export function subscribeMessages(
   conversationId: string,
   uid: string,
-  callback: (messages: ChatMessage[]) => void
+  callback: (messages: ChatMessage[]) => void,
+  onError?: (error: unknown) => void
 ): Unsubscribe {
   const q = query(
     collection(db, 'conversations', conversationId, 'messages'),
@@ -123,11 +138,13 @@ export function subscribeMessages(
     q,
     (snapshot) => {
       const msgs = snapshot.docs.map((d) => d.data() as ChatMessage);
-      msgs.sort((a, b) => (a.createdAt?.toMillis() || 0) - (b.createdAt?.toMillis() || 0));
+      msgs.sort((a, b) => getPendingSafeMillis(a.createdAt) - getPendingSafeMillis(b.createdAt));
       callback(msgs);
     },
-    (error) =>
-      handleFirestoreError(error, OperationType.LIST, `conversations/${conversationId}/messages`)
+    (error) => {
+      console.error(`Firestore listener error (conversations/${conversationId}/messages):`, error);
+      onError?.(error);
+    }
   );
 }
 
@@ -209,8 +226,8 @@ export async function sendMessage(
       relatedConversationId: conversation.id,
       relatedMessageId: msgRef.id,
       actionUrl: `/?view=messages&conversationId=${encodeURIComponent(conversation.id)}&uid=${encodeURIComponent(senderId)}`,
-    }).catch(() => {
-      // Never block message delivery if notification creation fails
+    }).catch((err) => {
+      console.warn('Message notification skipped:', err);
     });
   }
 }

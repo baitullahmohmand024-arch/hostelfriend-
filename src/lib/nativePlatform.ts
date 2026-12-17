@@ -1,6 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 
-export const CANONICAL_PUBLIC_APP_URL = 'https://facebook-like-mu.vercel.app';
+export const CANONICAL_PUBLIC_APP_URL = 'https://hostelfriend.vercel.app';
 
 /**
  * Returns true when running inside a native Capacitor container (e.g., Android/iOS APK),

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -42,6 +42,8 @@ export function PostDetailModal({
   const [notFound, setNotFound] = useState(false);
   const [userReaction, setUserReaction] = useState<ReactionType | null>(null);
   const [isSaved, setIsSaved] = useState(false);
+  const reactionBusyRef = useRef(false);
+  const activeUid = profile?.uid || null;
 
   useModalBackHandler(Boolean(postId), onClose);
 
@@ -58,8 +60,8 @@ export function PostDetailModal({
 
     Promise.all([
       fetchPostById(postId),
-      profile ? getUserPostReactions(profile.uid) : Promise.resolve(new Map<string, ReactionType>()),
-      profile ? getUserSavedPostIds(profile.uid) : Promise.resolve(new Set<string>()),
+      activeUid ? getUserPostReactions(activeUid) : Promise.resolve(new Map<string, ReactionType>()),
+      activeUid ? getUserSavedPostIds(activeUid) : Promise.resolve(new Set<string>()),
     ])
       .then(([loaded, reactions, saves]) => {
         if (cancelled) return;
@@ -82,7 +84,7 @@ export function PostDetailModal({
     return () => {
       cancelled = true;
     };
-  }, [postId, profile]);
+  }, [postId, activeUid]);
 
   if (!postId) return null;
 
@@ -91,13 +93,15 @@ export function PostDetailModal({
       onRequireAuth();
       return;
     }
+    if (reactionBusyRef.current) return;
+    reactionBusyRef.current = true;
     const prevReaction = userReaction;
     const prevSnapshot = { likesCount: target.likesCount, reactionCounts: target.reactionCounts };
     const optimistic = computeNextReactionState(target, prevReaction, nextReactionChoice);
 
     setUserReaction(optimistic.nextReaction);
     setPost((p) =>
-      p
+      p && p.id === target.id
         ? {
             ...p,
             likesCount: optimistic.nextLikesCount,
@@ -110,7 +114,7 @@ export function PostDetailModal({
       const committed = await reactToPost(target, profile, optimistic.nextReaction);
       setUserReaction(committed.nextReaction);
       setPost((p) =>
-        p
+        p && p.id === target.id
           ? {
               ...p,
               likesCount: committed.nextLikesCount,
@@ -118,17 +122,10 @@ export function PostDetailModal({
             }
           : p
       );
-      if (committed.legacyNotice) {
-        showToast({
-          type: 'info',
-          title: 'Reaction saved as Like',
-          description: committed.legacyNotice,
-        });
-      }
     } catch (err) {
       setUserReaction(prevReaction);
       setPost((p) =>
-        p
+        p && p.id === target.id
           ? {
               ...p,
               likesCount: prevSnapshot.likesCount,
@@ -141,6 +138,8 @@ export function PostDetailModal({
         title: 'Could not update reaction',
         description: formatUserFriendlyError(err, 'Please try again.'),
       });
+    } finally {
+      reactionBusyRef.current = false;
     }
   };
 

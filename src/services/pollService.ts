@@ -481,7 +481,7 @@ export function subscribeUserPollVotes(
     callback(merged);
   };
 
-  const nativeQuery = query(collection(db, 'pollVotes'), where('userId', '==', uid));
+  const nativeQuery = query(collection(db, 'pollVotes'), where('userId', '==', uid), limit(200));
   let unsubNative: Unsubscribe | null = null;
   unsubNative = onSnapshot(
     nativeQuery,

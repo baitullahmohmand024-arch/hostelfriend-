@@ -146,6 +146,7 @@ export function ExplorePage({
 
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const fetchedMediaTypesRef = useRef<Set<'image' | 'video'>>(new Set());
+  const reactionBusyRef = useRef<Set<string>>(new Set());
 
   const blockedSet = useMemo(
     () => new Set(privateSettings?.blockedUserIds || []),
@@ -603,6 +604,8 @@ export function ExplorePage({
       onRequireAuth();
       return;
     }
+    if (reactionBusyRef.current.has(post.id)) return;
+    reactionBusyRef.current.add(post.id);
     const prevReaction = userReactions.get(post.id) || null;
     const prevLikesCount = post.likesCount;
     const prevReactionCounts = post.reactionCounts;
@@ -665,13 +668,6 @@ export function ExplorePage({
             }
           : prev
       );
-      if (committed.legacyNotice) {
-        showToast({
-          type: 'info',
-          title: 'Reaction saved as Like',
-          description: committed.legacyNotice,
-        });
-      }
     } catch (err) {
       setUserReactions((prev) => {
         const next = new Map(prev);
@@ -697,6 +693,8 @@ export function ExplorePage({
         title: 'Could not update reaction',
         description: formatUserFriendlyError(err, 'Please try again.'),
       });
+    } finally {
+      reactionBusyRef.current.delete(post.id);
     }
   };
 
@@ -778,7 +776,7 @@ export function ExplorePage({
             <p className="text-xs sm:text-sm text-ink-muted max-w-2xl">
               {matchingPostsResult.isPersonalized && filter === 'for-you' && !hasActiveFilterOrSearch
                 ? 'Tailored from your follows, likes, saved posts, and hostel community.'
-                : 'Explore popular campus photos, videos, trending topics, and fellow hostel members.'}
+                : 'Explore popular campus photos, trending topics, and fellow hostel members.'}
             </p>
           </div>
 
@@ -1286,7 +1284,7 @@ export function ExplorePage({
                 <p className="text-xs text-ink-muted max-w-md mx-auto">
                   {hasActiveFilterOrSearch
                     ? 'Try a different keyword, check your hashtag spelling, or switch discovery filters.'
-                    : 'As members share new photos, videos, and stories, they will appear here automatically.'}
+                    : 'As members share new photos and stories, they will appear here automatically.'}
                 </p>
                 {(hasActiveFilterOrSearch || filter !== 'for-you') && (
                   <button

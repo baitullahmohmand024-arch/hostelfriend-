@@ -35,14 +35,60 @@ import {
 import {
   computeNextReactionState,
   formatReactionNotificationAction,
+  normalizePostReactionCounts,
   normalizeReactionType,
 } from '../utils/reactions';
-import {
-  buildNotificationPayload,
-  createAppNotification,
-  shouldSkipDedupeKey,
-} from './notificationService';
+import { sanitizeUsername } from '../utils/formatters';
+import { createAppNotification } from './notificationService';
 import { isLegacyVoteCommentText } from './pollService';
+
+const REACTION_KEYS: ReadonlyArray<ReactionType> = ['like', 'love', 'haha', 'wow', 'sad', 'care'];
+
+function sanitizePostAuthor(author: UserProfile): {
+  authorUsername: string;
+  authorName: string;
+  authorAvatarUrl: string;
+} {
+  const cleaned = sanitizeUsername(author.username || '');
+  const authorUsername = cleaned.length >= 3 ? cleaned : 'member';
+  const authorName = (author.fullName || authorUsername).trim().slice(0, 64) || authorUsername;
+  const authorAvatarUrl = (author.avatarUrl || '').slice(0, 32768);
+  return { authorUsername, authorName, authorAvatarUrl };
+}
+
+function reconcileReactionCountsToTotal(
+  counts: Partial<Record<ReactionType, number>>,
+  targetTotal: number,
+  preferredType: ReactionType = 'like'
+): Record<ReactionType, number> {
+  const safeTarget = Math.max(0, Math.floor(Number(targetTotal) || 0));
+  const next: Record<ReactionType, number> = {
+    like: Math.max(0, Math.floor(Number(counts.like) || 0)),
+    love: Math.max(0, Math.floor(Number(counts.love) || 0)),
+    haha: Math.max(0, Math.floor(Number(counts.haha) || 0)),
+    wow: Math.max(0, Math.floor(Number(counts.wow) || 0)),
+    sad: Math.max(0, Math.floor(Number(counts.sad) || 0)),
+    care: Math.max(0, Math.floor(Number(counts.care) || 0)),
+  };
+
+  const sum = next.like + next.love + next.haha + next.wow + next.sad + next.care;
+  if (sum < safeTarget) {
+    next[preferredType] += safeTarget - sum;
+  } else if (sum > safeTarget) {
+    let excess = sum - safeTarget;
+    for (const key of REACTION_KEYS) {
+      if (key === preferredType || excess <= 0) continue;
+      const take = Math.min(next[key], excess);
+      next[key] -= take;
+      excess -= take;
+    }
+    if (excess > 0) {
+      next[preferredType] = Math.max(0, next[preferredType] - excess);
+    }
+  }
+
+  return next;
+}
 
 export async function createPost(params: {
   author: UserProfile;
@@ -53,16 +99,31 @@ export async function createPost(params: {
   caption: string;
   hashtags: string[];
 }): Promise<string> {
+  if (params.mediaType === 'video') {
+    throw new Error('Video uploads are currently disabled. Please upload a photo instead.');
+  }
+
+  const trimmedMediaUrl = params.mediaType === 'text' ? '' : (params.mediaUrl || '').trim();
+  if (params.mediaType === 'image') {
+    if (!trimmedMediaUrl) {
+      throw new Error('Photo upload did not produce a valid image URL. Please try again.');
+    }
+    if (trimmedMediaUrl.length > 500_000) {
+      throw new Error('This photo is still too large to publish. Please try a smaller photo.');
+    }
+  }
+
+  const safeAuthor = sanitizePostAuthor(params.author);
   const postRef = doc(collection(db, 'posts'));
   const batch = writeBatch(db);
 
   const basePostPayload = {
     id: postRef.id,
     authorId: params.author.uid,
-    authorUsername: params.author.username,
-    authorName: params.author.fullName,
-    authorAvatarUrl: (params.author.avatarUrl || '').slice(0, 32768),
-    mediaUrl: params.mediaType === 'text' ? '' : params.mediaUrl.slice(0, 500000),
+    authorUsername: safeAuthor.authorUsername,
+    authorName: safeAuthor.authorName,
+    authorAvatarUrl: safeAuthor.authorAvatarUrl,
+    mediaUrl: trimmedMediaUrl,
     ...(params.thumbnailUrl ? { thumbnailUrl: params.thumbnailUrl.slice(0, 100000) } : {}),
     mediaType: params.mediaType,
     aspectRatio: params.aspectRatio,
@@ -335,7 +396,7 @@ export async function fetchTrendsSample(sampleSize = 100): Promise<Post[]> {
 
 export async function getUserPostReactions(uid: string): Promise<Map<string, ReactionType>> {
   try {
-    const q = query(collection(db, 'likes'), where('userId', '==', uid));
+    const q = query(collection(db, 'likes'), where('userId', '==', uid), limit(500));
     const snap = await getDocs(q);
     const reactions = new Map<string, ReactionType>();
     snap.docs.forEach((docSnap) => {
@@ -360,10 +421,7 @@ export interface ReactToPostResult {
   nextReaction: ReactionType | null;
   nextLikesCount: number;
   nextReactionCounts: ReactionCounts;
-  legacyNotice?: string;
 }
-
-let hasShownLegacyReactionNotice = false;
 
 export async function reactToPost(
   post: Post,
@@ -373,12 +431,13 @@ export async function reactToPost(
   const likeId = `${post.id}_${actor.uid}`;
   const likeRef = doc(db, 'likes', likeId);
   const postRef = doc(db, 'posts', post.id);
-  const safeAvatar = (actor.avatarUrl || '').slice(0, 32768);
-  const safeUsername = (actor.username || 'member').slice(0, 24);
-  const safeName = (actor.fullName || safeUsername || 'Member').slice(0, 64);
+  const safeAuthor = sanitizePostAuthor(actor);
+  const safeAvatar = safeAuthor.authorAvatarUrl;
+  const safeUsername = safeAuthor.authorUsername;
+  const safeName = safeAuthor.authorName;
 
   try {
-    return await runTransaction(db, async (transaction) => {
+    const outcome = await runTransaction(db, async (transaction) => {
       const [postSnap, likeSnap] = await Promise.all([
         transaction.get(postRef),
         transaction.get(likeRef),
@@ -389,6 +448,7 @@ export async function reactToPost(
       }
 
       const livePost = postSnap.data() as Post;
+      const existingLikes = Math.max(0, Math.floor(Number(livePost.likesCount) || 0));
       const previousReaction = likeSnap.exists()
         ? normalizeReactionType((likeSnap.data() as { reactionType?: string }).reactionType)
         : null;
@@ -397,21 +457,51 @@ export async function reactToPost(
 
       if (previousReaction === computed.nextReaction) {
         return {
-          previousReaction,
-          nextReaction: computed.nextReaction,
-          nextLikesCount: computed.nextLikesCount,
-          nextReactionCounts: computed.nextReactionCounts,
+          result: {
+            previousReaction,
+            nextReaction: computed.nextReaction,
+            nextLikesCount: existingLikes,
+            nextReactionCounts: reconcileReactionCountsToTotal(
+              normalizePostReactionCounts(livePost),
+              existingLikes,
+              previousReaction || 'like'
+            ),
+          },
+          notify: null as { recipientId: string; reactionType: ReactionType } | null,
         };
       }
 
       if (computed.nextReaction === null && previousReaction !== null) {
+        const nextLikesCount = existingLikes >= 1 ? existingLikes - 1 : 0;
+        const nextReactionCounts = reconcileReactionCountsToTotal(
+          computed.nextReactionCounts,
+          nextLikesCount,
+          'like'
+        );
         transaction.delete(likeRef);
         transaction.update(postRef, {
-          likesCount: computed.nextLikesCount,
-          reactionCounts: computed.nextReactionCounts,
+          likesCount: nextLikesCount,
+          reactionCounts: nextReactionCounts,
           updatedAt: serverTimestamp(),
         });
-      } else if (previousReaction === null && computed.nextReaction !== null) {
+        return {
+          result: {
+            previousReaction,
+            nextReaction: null,
+            nextLikesCount,
+            nextReactionCounts,
+          },
+          notify: null as { recipientId: string; reactionType: ReactionType } | null,
+        };
+      }
+
+      if (previousReaction === null && computed.nextReaction !== null) {
+        const nextLikesCount = existingLikes + 1;
+        const nextReactionCounts = reconcileReactionCountsToTotal(
+          computed.nextReactionCounts,
+          nextLikesCount,
+          computed.nextReaction
+        );
         transaction.set(likeRef, {
           id: likeId,
           postId: post.id,
@@ -424,52 +514,73 @@ export async function reactToPost(
           updatedAt: serverTimestamp(),
         });
         transaction.update(postRef, {
-          likesCount: computed.nextLikesCount,
-          reactionCounts: computed.nextReactionCounts,
+          likesCount: nextLikesCount,
+          reactionCounts: nextReactionCounts,
           updatedAt: serverTimestamp(),
         });
 
-        if (
-          livePost.authorId !== actor.uid &&
-          !shouldSkipDedupeKey(`like:${actor.uid}:${post.id}`)
-        ) {
-          const notifRef = doc(collection(db, 'notifications'));
-          const { title, actionPhrase } = formatReactionNotificationAction(computed.nextReaction);
-          transaction.set(
-            notifRef,
-            buildNotificationPayload(notifRef.id, {
-              recipientId: livePost.authorId,
-              actor,
-              type: 'POST_LIKE',
-              title,
-              body: `${safeName} ${actionPhrase}`,
-              message: actionPhrase,
-              postId: post.id,
-              relatedPostId: post.id,
-            })
-          );
-        }
-      } else if (previousReaction !== null && computed.nextReaction !== null) {
-        transaction.update(likeRef, {
-          reactionType: computed.nextReaction,
-          userUsername: safeUsername,
-          userName: safeName,
-          userAvatarUrl: safeAvatar,
-          updatedAt: serverTimestamp(),
-        });
-        transaction.update(postRef, {
-          reactionCounts: computed.nextReactionCounts,
-          updatedAt: serverTimestamp(),
-        });
+        return {
+          result: {
+            previousReaction: null,
+            nextReaction: computed.nextReaction,
+            nextLikesCount,
+            nextReactionCounts,
+          },
+          notify:
+            livePost.authorId !== actor.uid
+              ? { recipientId: livePost.authorId, reactionType: computed.nextReaction }
+              : null,
+        };
       }
 
+      const switchedReaction = computed.nextReaction as ReactionType;
+      const nextLikesCount = existingLikes;
+      const nextReactionCounts = reconcileReactionCountsToTotal(
+        computed.nextReactionCounts,
+        nextLikesCount,
+        switchedReaction
+      );
+      transaction.update(likeRef, {
+        reactionType: switchedReaction,
+        userUsername: safeUsername,
+        userName: safeName,
+        userAvatarUrl: safeAvatar,
+        updatedAt: serverTimestamp(),
+      });
+      transaction.update(postRef, {
+        reactionCounts: nextReactionCounts,
+        updatedAt: serverTimestamp(),
+      });
+
       return {
-        previousReaction,
-        nextReaction: computed.nextReaction,
-        nextLikesCount: computed.nextLikesCount,
-        nextReactionCounts: computed.nextReactionCounts,
+        result: {
+          previousReaction,
+          nextReaction: switchedReaction,
+          nextLikesCount,
+          nextReactionCounts,
+        },
+        notify: null as { recipientId: string; reactionType: ReactionType } | null,
       };
     });
+
+    if (outcome.notify) {
+      const { title, actionPhrase } = formatReactionNotificationAction(outcome.notify.reactionType);
+      void createAppNotification({
+        recipientId: outcome.notify.recipientId,
+        actor,
+        type: 'POST_LIKE',
+        title,
+        body: `${safeName} ${actionPhrase}`,
+        message: actionPhrase,
+        postId: post.id,
+        relatedPostId: post.id,
+        dedupeKey: `like:${actor.uid}:${post.id}`,
+      }).catch((err) => {
+        console.warn('Reaction notification skipped:', err);
+      });
+    }
+
+    return outcome.result;
   } catch (error) {
     if (!isPermissionDeniedError(error)) {
       handleFirestoreError(error, OperationType.WRITE, `likes/${likeId}`);
@@ -477,9 +588,8 @@ export async function reactToPost(
 
     // Legacy rules fallback: currently deployed rules on hostelify-ddc5a may only permit
     // the 4-field like doc { id, postId, userId, createdAt } and { likesCount, updatedAt } on posts.
-    let postAuthorIdForNotif: string | null = null;
     try {
-      const legacyResult = await runTransaction(db, async (transaction) => {
+      const legacyOutcome = await runTransaction(db, async (transaction) => {
         const [postSnap, likeSnap] = await Promise.all([
           transaction.get(postRef),
           transaction.get(likeRef),
@@ -490,21 +600,28 @@ export async function reactToPost(
         }
 
         const livePost = postSnap.data() as Post;
+        const existingLikes = Math.max(0, Math.floor(Number(livePost.likesCount) || 0));
         const previousReaction = likeSnap.exists()
           ? normalizeReactionType((likeSnap.data() as { reactionType?: string }).reactionType)
           : null;
 
         if (targetReaction === null || targetReaction === previousReaction) {
           if (!likeSnap.exists()) {
-            const computedNoop = computeNextReactionState(livePost, null, null);
             return {
-              previousReaction: null,
-              nextReaction: null,
-              nextLikesCount: computedNoop.nextLikesCount,
-              nextReactionCounts: computedNoop.nextReactionCounts,
+              result: {
+                previousReaction: null,
+                nextReaction: null,
+                nextLikesCount: existingLikes,
+                nextReactionCounts: reconcileReactionCountsToTotal(
+                  normalizePostReactionCounts(livePost),
+                  existingLikes,
+                  'like'
+                ),
+              },
+              notifyAuthorId: null as string | null,
             };
           }
-          const nextLikes = Math.max(0, Math.floor(Number(livePost.likesCount) || 0) - 1);
+          const nextLikes = existingLikes >= 1 ? existingLikes - 1 : 0;
           const computed = computeNextReactionState(livePost, previousReaction, null);
           transaction.delete(likeRef);
           transaction.update(postRef, {
@@ -512,20 +629,37 @@ export async function reactToPost(
             updatedAt: serverTimestamp(),
           });
           return {
-            previousReaction,
-            nextReaction: null,
-            nextLikesCount: nextLikes,
-            nextReactionCounts: computed.nextReactionCounts,
+            result: {
+              previousReaction,
+              nextReaction: null,
+              nextLikesCount: nextLikes,
+              nextReactionCounts: reconcileReactionCountsToTotal(
+                computed.nextReactionCounts,
+                nextLikes,
+                'like'
+              ),
+            },
+            notifyAuthorId: null as string | null,
           };
         }
 
         if (likeSnap.exists()) {
-          throw new Error(
-            'Deploy the updated firestore.rules to Firebase to switch between reaction types.'
-          );
+          return {
+            result: {
+              previousReaction,
+              nextReaction: previousReaction,
+              nextLikesCount: existingLikes,
+              nextReactionCounts: reconcileReactionCountsToTotal(
+                normalizePostReactionCounts(livePost),
+                existingLikes,
+                previousReaction || 'like'
+              ),
+            },
+            notifyAuthorId: null as string | null,
+          };
         }
 
-        const nextLikes = Math.max(0, Math.floor(Number(livePost.likesCount) || 0)) + 1;
+        const nextLikes = existingLikes + 1;
         const computed = computeNextReactionState(livePost, null, 'like');
         transaction.set(likeRef, {
           id: likeId,
@@ -537,31 +671,25 @@ export async function reactToPost(
           likesCount: nextLikes,
           updatedAt: serverTimestamp(),
         });
-        postAuthorIdForNotif = livePost.authorId;
-
-        let legacyNotice: string | undefined;
-        if (targetReaction !== 'like' && !hasShownLegacyReactionNotice) {
-          hasShownLegacyReactionNotice = true;
-          legacyNotice =
-            'Saved as Like. Publish the updated firestore.rules in Firebase Console to enable all 6 reaction types.';
-        }
 
         return {
-          previousReaction: null,
-          nextReaction: 'like' as ReactionType,
-          nextLikesCount: nextLikes,
-          nextReactionCounts: computed.nextReactionCounts,
-          legacyNotice,
+          result: {
+            previousReaction: null,
+            nextReaction: 'like' as ReactionType,
+            nextLikesCount: nextLikes,
+            nextReactionCounts: reconcileReactionCountsToTotal(
+              computed.nextReactionCounts,
+              nextLikes,
+              'like'
+            ),
+          },
+          notifyAuthorId: livePost.authorId !== actor.uid ? livePost.authorId : null,
         };
       });
 
-      if (
-        postAuthorIdForNotif &&
-        postAuthorIdForNotif !== actor.uid &&
-        legacyResult.nextReaction !== null
-      ) {
+      if (legacyOutcome.notifyAuthorId && legacyOutcome.result.nextReaction !== null) {
         void createAppNotification({
-          recipientId: postAuthorIdForNotif,
+          recipientId: legacyOutcome.notifyAuthorId,
           actor,
           type: 'POST_LIKE',
           title: 'New Like',
@@ -570,19 +698,13 @@ export async function reactToPost(
           postId: post.id,
           relatedPostId: post.id,
           dedupeKey: `like:${actor.uid}:${post.id}`,
-        }).catch(() => {
-          // Non-blocking under legacy rules
+        }).catch((err) => {
+          console.warn('Legacy reaction notification skipped:', err);
         });
       }
 
-      return legacyResult;
+      return legacyOutcome.result;
     } catch (legacyError) {
-      if (
-        legacyError instanceof Error &&
-        legacyError.message.includes('Deploy the updated firestore.rules')
-      ) {
-        throw legacyError;
-      }
       handleFirestoreError(legacyError, OperationType.WRITE, `likes/${likeId}`);
     }
   }
@@ -672,7 +794,7 @@ export async function fetchPostReactions(
 
 export async function getUserSavedPostIds(uid: string): Promise<Set<string>> {
   try {
-    const q = query(collection(db, 'savedPosts'), where('userId', '==', uid));
+    const q = query(collection(db, 'savedPosts'), where('userId', '==', uid), limit(500));
     const snap = await getDocs(q);
     return new Set(snap.docs.map((d) => d.data().postId as string));
   } catch (error) {
@@ -729,82 +851,110 @@ export async function addComment(
   const cleanText = text.trim().slice(0, 500);
   if (!cleanText) throw new Error('Comment cannot be empty.');
 
+  const safeAuthor = sanitizePostAuthor(actor);
   const commentRef = doc(collection(db, 'comments'));
   const batch = writeBatch(db);
 
-  const commentData = {
+  const baseCommentData = {
     id: commentRef.id,
     postId: post.id,
     postAuthorId: post.authorId,
     authorId: actor.uid,
-    authorUsername: actor.username,
-    authorName: actor.fullName,
-    authorAvatarUrl: actor.avatarUrl,
+    authorUsername: safeAuthor.authorUsername,
+    authorName: safeAuthor.authorName,
+    authorAvatarUrl: safeAuthor.authorAvatarUrl,
     text: cleanText,
-    ...(replyTo
-      ? {
-          parentCommentId: replyTo.parentCommentId,
-          replyToUserId: replyTo.replyToUserId,
-          replyToUsername: replyTo.replyToUsername,
-        }
-      : {}),
     isPublic: true,
     createdAt: serverTimestamp(),
   };
 
-  batch.set(commentRef, commentData);
+  let savedCommentData: typeof baseCommentData & {
+    parentCommentId?: string;
+    replyToUserId?: string;
+    replyToUsername?: string;
+  } = {
+    ...baseCommentData,
+    ...(replyTo
+      ? {
+          parentCommentId: replyTo.parentCommentId.slice(0, 128),
+          replyToUserId: replyTo.replyToUserId.slice(0, 128),
+          replyToUsername: (sanitizeUsername(replyTo.replyToUsername || '') || 'member').slice(0, 24),
+        }
+      : {}),
+  };
+
+  batch.set(commentRef, savedCommentData);
   batch.update(doc(db, 'posts', post.id), {
     commentsCount: increment(1),
     updatedAt: serverTimestamp(),
   });
 
+  try {
+    await batch.commit();
+  } catch (error) {
+    if (isPermissionDeniedError(error) && replyTo) {
+      const replyHandle = (sanitizeUsername(replyTo.replyToUsername || '') || 'member').slice(0, 24);
+      const alreadyPrefixed = cleanText.toLowerCase().startsWith(`@${replyHandle.toLowerCase()}`);
+      const legacyText = alreadyPrefixed
+        ? cleanText
+        : `@${replyHandle} ${cleanText}`.slice(0, 500);
+      savedCommentData = {
+        ...baseCommentData,
+        text: legacyText,
+      };
+      const legacyBatch = writeBatch(db);
+      legacyBatch.set(commentRef, savedCommentData);
+      legacyBatch.update(doc(db, 'posts', post.id), {
+        commentsCount: increment(1),
+        updatedAt: serverTimestamp(),
+      });
+      try {
+        await legacyBatch.commit();
+      } catch (legacyError) {
+        handleFirestoreError(legacyError, OperationType.WRITE, `comments/${commentRef.id}`);
+      }
+    } else {
+      handleFirestoreError(error, OperationType.WRITE, `comments/${commentRef.id}`);
+    }
+  }
+
+  // Send reply, comment, and @mention notifications in the background after the comment commits
   const notifiedUids = new Set<string>([actor.uid]);
 
   if (replyTo && replyTo.replyToUserId && !notifiedUids.has(replyTo.replyToUserId)) {
     notifiedUids.add(replyTo.replyToUserId);
-    const replyNotifRef = doc(collection(db, 'notifications'));
-    batch.set(
-      replyNotifRef,
-      buildNotificationPayload(replyNotifRef.id, {
-        recipientId: replyTo.replyToUserId,
-        actor,
-        type: 'COMMENT_REPLY',
-        title: 'New Reply',
-        body: `${actor.fullName} replied to your comment.`,
-        message: `replied to your comment: "${cleanText.slice(0, 60)}"`,
-        postId: post.id,
-        relatedPostId: post.id,
-        relatedCommentId: commentRef.id,
-      })
-    );
+    void createAppNotification({
+      recipientId: replyTo.replyToUserId,
+      actor,
+      type: 'COMMENT_REPLY',
+      title: 'New Reply',
+      body: `${safeAuthor.authorName} replied to your comment.`,
+      message: `replied to your comment: "${cleanText.slice(0, 60)}"`,
+      postId: post.id,
+      relatedPostId: post.id,
+      relatedCommentId: commentRef.id,
+    }).catch((err) => {
+      console.warn('Reply notification skipped:', err);
+    });
   }
 
   if (post.authorId !== actor.uid && !notifiedUids.has(post.authorId)) {
     notifiedUids.add(post.authorId);
-    const notifRef = doc(collection(db, 'notifications'));
-    batch.set(
-      notifRef,
-      buildNotificationPayload(notifRef.id, {
-        recipientId: post.authorId,
-        actor,
-        type: 'POST_COMMENT',
-        title: 'New Comment',
-        body: `${actor.fullName} commented on your post.`,
-        message: `commented on your post: "${cleanText.slice(0, 60)}"`,
-        postId: post.id,
-        relatedPostId: post.id,
-        relatedCommentId: commentRef.id,
-      })
-    );
+    void createAppNotification({
+      recipientId: post.authorId,
+      actor,
+      type: 'POST_COMMENT',
+      title: 'New Comment',
+      body: `${safeAuthor.authorName} commented on your post.`,
+      message: `commented on your post: "${cleanText.slice(0, 60)}"`,
+      postId: post.id,
+      relatedPostId: post.id,
+      relatedCommentId: commentRef.id,
+    }).catch((err) => {
+      console.warn('Comment notification skipped:', err);
+    });
   }
 
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `comments/${commentRef.id}`);
-  }
-
-  // Send @mention notifications for users tagged inside the comment
   const mentionMatches = Array.from(
     new Set((cleanText.match(/@([a-zA-Z0-9_]{3,24})/g) || []).map((m) => m.slice(1).toLowerCase()))
   ).slice(0, 5);
@@ -826,7 +976,7 @@ export async function addComment(
                   actor,
                   type: 'USER_MENTION',
                   title: 'Mentioned in Comment',
-                  body: `${actor.fullName} mentioned you in a comment.`,
+                  body: `${safeAuthor.authorName} mentioned you in a comment.`,
                   message: `mentioned you in a comment: "${cleanText.slice(0, 60)}"`,
                   postId: post.id,
                   relatedPostId: post.id,
@@ -842,7 +992,7 @@ export async function addComment(
   }
 
   return {
-    ...commentData,
+    ...savedCommentData,
     createdAt: null,
   };
 }

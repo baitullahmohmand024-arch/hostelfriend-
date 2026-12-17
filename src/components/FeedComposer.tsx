@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   BarChart3,
   FileText,
-  Film,
   Hash,
   Image as ImageIcon,
   Loader2,
@@ -17,6 +16,7 @@ import { useToast } from '../context/ToastContext';
 import { AspectRatioType, Poll, Post } from '../types';
 import {
   checkStorageBucketAvailable,
+  checkVercelBlobAvailable,
   formatBytes,
   PreparedMedia,
   prepareMediaForUpload,
@@ -59,14 +59,11 @@ export function FeedComposer({
   const [originalFileName, setOriginalFileName] = useState('');
   const [aspectRatio, setAspectRatio] = useState<AspectRatioType>('landscape');
   const [stage, setStage] = useState<Stage>('idle');
-  const [optimizingStatus, setOptimizingStatus] = useState<string>('');
-  const [optimizingPercent, setOptimizingPercent] = useState<number | null>(null);
   const [telemetry, setTelemetry] = useState<UploadTelemetry | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [instantPreviewUrl, setInstantPreviewUrl] = useState<string | null>(null);
 
   const imageInputRef = useRef<HTMLInputElement>(null);
-  const videoInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const instantPreviewRef = useRef<string | null>(null);
   const selectionSeqRef = useRef(0);
@@ -75,7 +72,6 @@ export function FeedComposer({
   const uploadedCacheRef = useRef<{
     fingerprint: string;
     mediaUrl: string;
-    thumbnailUrl?: string;
   } | null>(null);
 
   const revokePreparedUrls = (item: PreparedMedia | null) => {
@@ -105,18 +101,15 @@ export function FeedComposer({
   const hasText = caption.trim().length > 0;
   const canPublish = Boolean(prepared || hasText);
 
-  const clearMedia = () => {
-    if (submittingRef.current) return;
+  const clearMedia = (force = false) => {
+    if (submittingRef.current && !force) return;
     selectionSeqRef.current++;
     if (instantPreviewRef.current) {
       URL.revokeObjectURL(instantPreviewRef.current);
       instantPreviewRef.current = null;
     }
     setInstantPreviewUrl(null);
-    setPrepared((prev) => {
-      revokePreparedUrls(prev);
-      return null;
-    });
+    setPrepared(null);
     uploadedCacheRef.current = null;
     setOriginalFileName('');
     setTelemetry(null);
@@ -124,8 +117,8 @@ export function FeedComposer({
     setErrorMsg('');
   };
 
-  const resetComposer = () => {
-    clearMedia();
+  const resetComposer = (force = false) => {
+    clearMedia(force);
     setCaption('');
     setHashtagInput('');
     setShowHashtags(false);
@@ -153,17 +146,13 @@ export function FeedComposer({
     setExpanded(true);
   };
 
-  const handlePickMedia = (kind: 'image' | 'video') => {
+  const handlePickMedia = () => {
     if (!profile) {
       onRequireAuth();
       return;
     }
     if (isBusy) return;
-    if (kind === 'image') {
-      imageInputRef.current?.click();
-    } else {
-      videoInputRef.current?.click();
-    }
+    imageInputRef.current?.click();
   };
 
   const handleFileSelected = async (file: File) => {
@@ -172,7 +161,7 @@ export function FeedComposer({
     const validation = validateMediaFile(file, platformSettings.maxUploadSizeMB);
     if (!validation.valid) {
       setExpanded(true);
-      setErrorMsg(validation.error || 'Invalid media file.');
+      setErrorMsg(validation.error || 'Please choose a valid photo.');
       return;
     }
 
@@ -188,37 +177,22 @@ export function FeedComposer({
       URL.revokeObjectURL(instantPreviewRef.current);
       instantPreviewRef.current = null;
     }
-    if (validation.mediaType === 'image') {
-      const quickUrl = URL.createObjectURL(file);
-      instantPreviewRef.current = quickUrl;
-      setInstantPreviewUrl(quickUrl);
-    } else {
-      setInstantPreviewUrl(null);
-    }
+    const quickUrl = URL.createObjectURL(file);
+    instantPreviewRef.current = quickUrl;
+    setInstantPreviewUrl(quickUrl);
 
     try {
-      setOptimizingStatus(
-        validation.mediaType === 'video' ? 'Inspecting video clip (10s max)...' : 'Optimizing image...'
-      );
-      setOptimizingPercent(null);
       const nextPrepared = await prepareMediaForUpload(file, {
         folder: 'posts',
         maxDimension: 1280,
         quality: 0.78,
-        onVideoProgress: (percent, label) => {
-          if (seq !== selectionSeqRef.current) return;
-          setOptimizingPercent(percent);
-          setOptimizingStatus(label);
-        },
+        precomputeDirectDataUrl: true,
       });
       if (seq !== selectionSeqRef.current) {
         revokePreparedUrls(nextPrepared);
         return;
       }
-      setPrepared((prev) => {
-        revokePreparedUrls(prev);
-        return nextPrepared;
-      });
+      setPrepared(nextPrepared);
       if (instantPreviewRef.current) {
         URL.revokeObjectURL(instantPreviewRef.current);
         instantPreviewRef.current = null;
@@ -235,14 +209,14 @@ export function FeedComposer({
       }
       setInstantPreviewUrl(null);
       setStage('idle');
-      setErrorMsg(formatUserFriendlyError(err, 'Could not process selected media.'));
+      setErrorMsg(formatUserFriendlyError(err, 'Could not process selected photo.'));
     }
   };
 
   const executePublish = async () => {
     if (!profile || submittingRef.current) return;
     if (!prepared && !hasText) {
-      setErrorMsg('Write a post or attach a photo or video to publish.');
+      setErrorMsg('Write a post or attach a photo to publish.');
       return;
     }
 
@@ -265,18 +239,15 @@ export function FeedComposer({
         });
       } else {
         let mediaUrl: string;
-        let thumbnailUrl: string | undefined;
 
         if (uploadedCacheRef.current?.fingerprint === prepared.fingerprint) {
           mediaUrl = uploadedCacheRef.current.mediaUrl;
-          thumbnailUrl = uploadedCacheRef.current.thumbnailUrl;
         } else {
-          const storageAvailable =
-            prepared.mediaType === 'image' && prepared.directDataUrl
-              ? await checkStorageBucketAvailable()
-              : true;
+          const [blobAvailable, storageAvailable] = prepared.directDataUrl
+            ? await Promise.all([checkVercelBlobAvailable(), checkStorageBucketAvailable()])
+            : [true, true];
 
-          if (!storageAvailable && prepared.directDataUrl) {
+          if (!blobAvailable && !storageAvailable && prepared.directDataUrl) {
             mediaUrl = prepared.directDataUrl;
           } else {
             setStage('uploading');
@@ -299,35 +270,19 @@ export function FeedComposer({
               onProgress: (next) => setTelemetry(next),
             });
 
-            const thumbUpload =
-              prepared.mediaType === 'video' && prepared.thumbnailFile
-                ? startResumableUpload({
-                    file: prepared.thumbnailFile,
-                    folder: 'thumbnails',
-                    userId: profile.uid,
-                    maxAutoRetries: 1,
-                  })
-                : null;
-
             cancelActiveUploadRef.current = () => {
               mainUpload.cancel();
-              thumbUpload?.cancel();
             };
 
-            const [mainRes, thumbRes] = await Promise.all([
-              mainUpload.promise,
-              thumbUpload ? thumbUpload.promise.catch(() => null) : Promise.resolve(null),
-            ]);
+            const mainRes = await mainUpload.promise;
 
             cancelActiveUploadRef.current = null;
             mediaUrl = mainRes.downloadUrl;
-            thumbnailUrl = thumbRes?.downloadUrl;
           }
 
           uploadedCacheRef.current = {
             fingerprint: prepared.fingerprint,
             mediaUrl,
-            thumbnailUrl,
           };
         }
 
@@ -335,8 +290,7 @@ export function FeedComposer({
         postId = await createPost({
           author: profile,
           mediaUrl,
-          thumbnailUrl,
-          mediaType: prepared.mediaType,
+          mediaType: 'image',
           aspectRatio,
           caption,
           hashtags: parsedTags,
@@ -351,14 +305,14 @@ export function FeedComposer({
         title: 'Post published!',
         description: 'Your post is now live on the Hostel Friend feed.',
       });
-      resetComposer();
+      resetComposer(true);
       onPostCreated(createdPost);
     } catch (err) {
       cancelActiveUploadRef.current = null;
       setStage('failed');
       if (err instanceof UploadCancelledError) {
         playSound('unlike');
-        setErrorMsg('Upload cancelled. Your caption and media are still ready.');
+        setErrorMsg('Upload cancelled. Your caption and photo are still ready.');
       } else {
         playSound('error');
         setErrorMsg(formatUserFriendlyError(err, 'Could not publish your post. Please try again.'));
@@ -371,7 +325,7 @@ export function FeedComposer({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!canPublish) {
-      setErrorMsg('Write something or attach a photo or video first.');
+      setErrorMsg('Write something or attach a photo first.');
       return;
     }
     void executePublish();
@@ -384,22 +338,11 @@ export function FeedComposer({
       aria-label="Create a post"
       className="glass-card rounded-2xl p-3.5 sm:p-4"
     >
-      {/* Hidden native inputs for 1-tap photo / video selection */}
+      {/* Hidden native input for 1-tap photo selection */}
       <input
         ref={imageInputRef}
         type="file"
         accept="image/jpeg,image/png,image/webp,image/gif"
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) void handleFileSelected(file);
-          e.target.value = '';
-        }}
-        className="hidden"
-      />
-      <input
-        ref={videoInputRef}
-        type="file"
-        accept="video/mp4,video/webm,video/quicktime"
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (file) void handleFileSelected(file);
@@ -425,23 +368,14 @@ export function FeedComposer({
             </button>
           </div>
 
-          <div className="pt-2.5 border-t border-hairline grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <div className="pt-2.5 border-t border-hairline grid grid-cols-3 gap-2">
             <button
               type="button"
-              onClick={() => handlePickMedia('image')}
+              onClick={handlePickMedia}
               className="min-h-[42px] px-2.5 rounded-xl glass-btn flex items-center justify-center gap-2 text-xs font-semibold text-ink whitespace-nowrap"
             >
               <ImageIcon className="w-4 h-4 text-accent shrink-0" />
               <span>Photo</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handlePickMedia('video')}
-              className="min-h-[42px] px-2.5 rounded-xl glass-btn flex items-center justify-center gap-2 text-xs font-semibold text-ink whitespace-nowrap"
-            >
-              <Film className="w-4 h-4 text-accent shrink-0" />
-              <span>Video</span>
             </button>
 
             <button
@@ -469,7 +403,7 @@ export function FeedComposer({
             resetComposer();
             onPollCreated?.(createdPoll);
           }}
-          onCancel={resetComposer}
+          onCancel={() => resetComposer()}
         />
       ) : (
         <form onSubmit={handleSubmit} className="space-y-3.5">
@@ -504,7 +438,7 @@ export function FeedComposer({
               <button
                 type="button"
                 disabled={isBusy}
-                onClick={resetComposer}
+                onClick={() => resetComposer()}
                 aria-label="Close composer"
                 className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-ink-muted hover:text-ink hover:bg-hover-tint transition-colors disabled:opacity-40"
               >
@@ -563,41 +497,22 @@ export function FeedComposer({
             <div className="rounded-xl bg-canvas border border-hairline py-8 px-4 flex flex-col items-center justify-center gap-2.5 text-center">
               <Loader2 className="w-5 h-5 text-accent animate-spin" />
               <p className="text-xs text-ink-muted">
-                {optimizingStatus || `Preparing ${originalFileName}...`}
+                Preparing {originalFileName}...
               </p>
-              {optimizingPercent !== null && (
-                <div className="w-44 h-1.5 rounded-full bg-surface-hover overflow-hidden">
-                  <div
-                    className="h-full bg-accent transition-all duration-150"
-                    style={{ width: `${optimizingPercent}%` }}
-                  />
-                </div>
-              )}
             </div>
           ) : prepared ? (
             <div className="space-y-2.5">
               <div className="relative rounded-xl overflow-hidden bg-canvas border border-hairline">
-                {prepared.mediaType === 'video' ? (
-                  <video
-                    src={prepared.previewUrl}
-                    poster={prepared.thumbnailPreviewUrl}
-                    controls
-                    playsInline
-                    preload="metadata"
-                    className="w-full max-h-[340px] object-contain mx-auto"
-                  />
-                ) : (
-                  <img
-                    src={prepared.previewUrl}
-                    alt="Selected post media"
-                    className="w-full max-h-[340px] object-contain mx-auto"
-                  />
-                )}
+                <img
+                  src={prepared.previewUrl}
+                  alt="Selected post photo"
+                  className="w-full max-h-[340px] object-contain mx-auto"
+                />
                 {!isBusy && (
                   <button
                     type="button"
-                    onClick={clearMedia}
-                    aria-label="Remove media"
+                    onClick={() => clearMedia()}
+                    aria-label="Remove photo"
                     className="min-w-[36px] min-h-[36px] flex items-center justify-center absolute top-2.5 right-2.5 rounded-full bg-black/75 text-white hover:bg-black transition-colors"
                   >
                     <X className="w-4 h-4" />
@@ -608,11 +523,6 @@ export function FeedComposer({
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
                 <span className="truncate font-mono tabular-nums">
                   {originalFileName} · {formatBytes(prepared.optimizedSize)} {prepared.formatLabel}
-                  {prepared.mediaType === 'video' && prepared.durationSeconds
-                    ? ` · ${prepared.durationSeconds.toFixed(1)}s${
-                        prepared.wasTrimmed ? ' (first 10s cut)' : ''
-                      }`
-                    : ''}
                 </span>
                 <div className="flex items-center gap-1">
                   {(
@@ -666,7 +576,7 @@ export function FeedComposer({
                 <span className="flex items-center gap-2 text-ink">
                   <Loader2 className="w-3.5 h-3.5 text-accent animate-spin" />
                   <span>
-                    {stage === 'saving' ? 'Publishing post...' : 'Uploading media...'}
+                    {stage === 'saving' ? 'Publishing post...' : 'Uploading photo...'}
                   </span>
                 </span>
                 <span className="font-mono tabular-nums text-accent font-semibold">
@@ -698,20 +608,11 @@ export function FeedComposer({
               <button
                 type="button"
                 disabled={isBusy}
-                onClick={() => handlePickMedia('image')}
+                onClick={handlePickMedia}
                 className="min-h-[38px] px-3 rounded-xl bg-surface-2 hover:bg-surface-hover border border-hairline text-xs font-medium text-ink inline-flex items-center gap-1.5 disabled:opacity-45 whitespace-nowrap"
               >
                 <ImageIcon className="w-3.5 h-3.5 text-accent" />
                 <span>Photo</span>
-              </button>
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => handlePickMedia('video')}
-                className="min-h-[38px] px-3 rounded-xl bg-surface-2 hover:bg-surface-hover border border-hairline text-xs font-medium text-ink inline-flex items-center gap-1.5 disabled:opacity-45 whitespace-nowrap"
-              >
-                <Film className="w-3.5 h-3.5 text-accent" />
-                <span>Video</span>
               </button>
               <button
                 type="button"

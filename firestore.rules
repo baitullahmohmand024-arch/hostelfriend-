@@ -440,7 +440,7 @@ service cloud.firestore {
       && isValidId(data.id)
       && isValidId(data.uid)
       && data.token is string && data.token.size() >= 10 && data.token.size() <= 512
-      && data.platform in ['web', 'android-pwa', 'ios-pwa']
+      && data.platform in ['web', 'android-pwa', 'ios-pwa', 'android-app']
       && data.userAgent is string && data.userAgent.size() <= 300
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
@@ -716,6 +716,7 @@ service cloud.firestore {
       allow create: if isNotSuspended()
                     && isValidId(postId)
                     && isValidPost(incoming())
+                    && incoming().mediaType != 'video'
                     && incoming().id == postId
                     && incoming().authorId == request.auth.uid
                     && incoming().likesCount == 0
@@ -752,8 +753,10 @@ service cloud.firestore {
                           ) ||
                           (
                             incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'reactionCounts', 'updatedAt'])
-                            && existing().likesCount >= 1
-                            && incoming().likesCount == existing().likesCount - 1
+                            && (
+                              (existing().likesCount >= 1 && incoming().likesCount == existing().likesCount - 1) ||
+                              (existing().likesCount == 0 && incoming().likesCount == 0)
+                            )
                             && exists(/databases/$(database)/documents/likes/$(postId + '_' + request.auth.uid))
                             && !existsAfter(/databases/$(database)/documents/likes/$(postId + '_' + request.auth.uid))
                           ) ||
@@ -791,6 +794,7 @@ service cloud.firestore {
       allow create: if isNotSuspended()
                     && isValidId(storyId)
                     && isValidStory(incoming())
+                    && incoming().mediaType == 'image'
                     && incoming().id == storyId
                     && incoming().authorId == request.auth.uid
                     && (!('likesCount' in incoming()) || incoming().likesCount == 0)
@@ -1014,8 +1018,16 @@ service cloud.firestore {
                     && isValidId(likeId)
                     && existing().userId == request.auth.uid
                     && exists(/databases/$(database)/documents/posts/$(existing().postId))
-                    && getAfter(/databases/$(database)/documents/posts/$(existing().postId)).data.likesCount
-                       == get(/databases/$(database)/documents/posts/$(existing().postId)).data.likesCount - 1;
+                    && (
+                      (
+                        get(/databases/$(database)/documents/posts/$(existing().postId)).data.likesCount >= 1
+                        && getAfter(/databases/$(database)/documents/posts/$(existing().postId)).data.likesCount
+                           == get(/databases/$(database)/documents/posts/$(existing().postId)).data.likesCount - 1
+                      ) || (
+                        get(/databases/$(database)/documents/posts/$(existing().postId)).data.likesCount == 0
+                        && getAfter(/databases/$(database)/documents/posts/$(existing().postId)).data.likesCount == 0
+                      )
+                    );
     }
 
     // Follows (/follows/{followId})

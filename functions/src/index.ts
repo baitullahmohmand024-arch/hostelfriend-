@@ -199,7 +199,11 @@ export const onNotificationCreated = onDocumentCreated(
     if (blockedIds.includes(notif.actorId)) return;
 
     const tokens = tokensSnap.docs
-      .map((d) => ({ ref: d.ref, token: d.data().token as string }))
+      .map((d) => ({
+        ref: d.ref,
+        token: d.data().token as string,
+        platform: (d.data().platform as string | undefined) || 'web',
+      }))
       .filter((t) => Boolean(t.token));
 
     if (tokens.length === 0) return;
@@ -220,51 +224,103 @@ export const onNotificationCreated = onDocumentCreated(
       canonical === 'NEW_MESSAGE' && notif.relatedConversationId
         ? `chat-${notif.relatedConversationId}`
         : notif.id;
+    const channelId =
+      canonical === 'NEW_MESSAGE'
+        ? 'messages'
+        : canonical === 'IMPORTANT_APP_ANNOUNCEMENT'
+          ? 'announcements'
+          : 'engagement';
 
-    // Send high-urgency data-only WebPush so unified /sw.js handles background display,
-    // Android vibration/renotify grouping, and exact deep-link click routing without
-    // Firebase SW's built-in click listener or relative webpush.fcmOptions.link errors.
-    const response = await messaging.sendEachForMulticast({
-      tokens: tokens.map((t) => t.token),
-      webpush: {
-        headers: {
-          Urgency: 'high',
-          TTL: '86400',
-        },
-      },
-      data: {
-        notificationId: notif.id,
-        type: canonical,
-        title,
-        body,
-        icon: '/icons/icon-192.png',
-        badge: '/icons/icon-192.png',
-        tag,
-        renotify: canonical === 'NEW_MESSAGE' ? 'true' : 'false',
-        timestamp: String(Date.now()),
-        actionUrl,
-        actorId: notif.actorId || '',
-        relatedPostId: notif.relatedPostId || notif.postId || '',
-        relatedCommentId: notif.relatedCommentId || '',
-        relatedConversationId: notif.relatedConversationId || '',
-        relatedRequestId: notif.relatedRequestId || '',
-      },
-    });
+    const dataPayload: Record<string, string> = {
+      notificationId: notif.id,
+      type: canonical,
+      title,
+      body,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      tag,
+      renotify: canonical === 'NEW_MESSAGE' ? 'true' : 'false',
+      timestamp: String(Date.now()),
+      actionUrl,
+      actorId: notif.actorId || '',
+      relatedPostId: notif.relatedPostId || notif.postId || '',
+      relatedCommentId: notif.relatedCommentId || '',
+      relatedConversationId: notif.relatedConversationId || '',
+      relatedRequestId: notif.relatedRequestId || '',
+    };
 
-    // Clean up invalid or expired FCM device tokens
+    const androidAppTokens = tokens.filter((t) => t.platform === 'android-app');
+    const webTokens = tokens.filter((t) => t.platform !== 'android-app');
     const cleanupPromises: Promise<unknown>[] = [];
-    response.responses.forEach((res, idx) => {
-      if (!res.success && res.error) {
-        const code = res.error.code;
-        if (
-          code === 'messaging/registration-token-not-registered' ||
-          code === 'messaging/invalid-registration-token' ||
-          code === 'messaging/mismatched-credential'
-        ) {
-          cleanupPromises.push(tokens[idx].ref.delete().catch(() => {}));
+
+    const collectInvalidTokens = (
+      batchTokens: typeof tokens,
+      responses: Array<{ success: boolean; error?: { code?: string } }>
+    ) => {
+      responses.forEach((res, idx) => {
+        if (!res.success && res.error) {
+          const code = res.error.code;
+          if (
+            code === 'messaging/registration-token-not-registered' ||
+            code === 'messaging/invalid-registration-token' ||
+            code === 'messaging/mismatched-credential'
+          ) {
+            cleanupPromises.push(batchTokens[idx].ref.delete().catch(() => {}));
+          }
         }
-      }
-    });
+      });
+    };
+
+    const sendTasks: Promise<void>[] = [];
+
+    if (androidAppTokens.length > 0) {
+      sendTasks.push(
+        messaging
+          .sendEachForMulticast({
+            tokens: androidAppTokens.map((t) => t.token),
+            notification: {
+              title,
+              body,
+            },
+            android: {
+              priority: 'high',
+              ttl: 86400 * 1000,
+              notification: {
+                channelId,
+                tag,
+                color: '#F5C542',
+              },
+            },
+            data: dataPayload,
+          })
+          .then((response) => {
+            collectInvalidTokens(androidAppTokens, response.responses);
+          })
+      );
+    }
+
+    if (webTokens.length > 0) {
+      // Send high-urgency data-only WebPush so unified /sw.js handles background display,
+      // vibration/renotify grouping, and exact deep-link click routing.
+      sendTasks.push(
+        messaging
+          .sendEachForMulticast({
+            tokens: webTokens.map((t) => t.token),
+            webpush: {
+              headers: {
+                Urgency: 'high',
+                TTL: '86400',
+              },
+            },
+            data: dataPayload,
+          })
+          .then((response) => {
+            collectInvalidTokens(webTokens, response.responses);
+          })
+      );
+    }
+
+    await Promise.all(sendTasks);
     if (cleanupPromises.length > 0) {
       await Promise.all(cleanupPromises);
     }

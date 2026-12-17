@@ -330,7 +330,7 @@
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "token": { "type": "string", "minLength": 10, "maxLength": 512 },
-        "platform": { "type": "string", "enum": ["web", "android-pwa", "ios-pwa"] },
+        "platform": { "type": "string", "enum": ["web", "android-pwa", "ios-pwa", "android-app"] },
         "userAgent": { "type": "string", "maxLength": 300 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

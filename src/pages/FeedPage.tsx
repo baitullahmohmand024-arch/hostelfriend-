@@ -96,10 +96,13 @@ export function FeedPage({
   );
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
   const fetchingFeedRef = useRef(false);
+  const reactionBusyRef = useRef<Set<string>>(new Set());
+  const storyLikeBusyRef = useRef<Set<string>>(new Set());
+  const activeUid = profile?.uid || null;
 
   const blockedSet = useMemo(
     () => new Set(privateSettings?.blockedUserIds || []),
-    [privateSettings]
+    [privateSettings?.blockedUserIds]
   );
 
   const friendUidSet = useMemo(() => {
@@ -129,13 +132,13 @@ export function FeedPage({
       setLastDoc(page.lastDoc);
       setHasMore(page.hasMore);
       setSuggestedMembers(
-        members.filter((m) => m.uid !== profile?.uid && !blockedSet.has(m.uid)).slice(0, 5)
+        members.filter((m) => m.uid !== activeUid && !blockedSet.has(m.uid)).slice(0, 5)
       );
 
-      if (profile) {
+      if (activeUid) {
         const [reactions, saves] = await Promise.all([
-          getUserPostReactions(profile.uid),
-          getUserSavedPostIds(profile.uid),
+          getUserPostReactions(activeUid),
+          getUserSavedPostIds(activeUid),
         ]);
         setUserReactions(reactions);
         setSavedIds(saves);
@@ -155,7 +158,7 @@ export function FeedPage({
       fetchingFeedRef.current = false;
       setLoading(false);
     }
-  }, [profile, blockedSet, showToast]);
+  }, [activeUid, blockedSet, showToast]);
 
   useEffect(() => {
     void loadInitialFeed();
@@ -265,6 +268,8 @@ export function FeedPage({
       onRequireAuth();
       return;
     }
+    if (reactionBusyRef.current.has(post.id)) return;
+    reactionBusyRef.current.add(post.id);
     const prevReaction = userReactions.get(post.id) || null;
     const prevLikesCount = post.likesCount;
     const prevReactionCounts = post.reactionCounts;
@@ -307,13 +312,6 @@ export function FeedPage({
             : p
         )
       );
-      if (committed.legacyNotice) {
-        showToast({
-          type: 'info',
-          title: 'Reaction saved as Like',
-          description: committed.legacyNotice,
-        });
-      }
     } catch (err) {
       setUserReactions((prev) => {
         const next = new Map(prev);
@@ -333,6 +331,8 @@ export function FeedPage({
         title: 'Could not update reaction',
         description: formatUserFriendlyError(err, 'Please try again.'),
       });
+    } finally {
+      reactionBusyRef.current.delete(post.id);
     }
   };
 
@@ -460,6 +460,8 @@ export function FeedPage({
       onRequireAuth();
       return;
     }
+    if (storyLikeBusyRef.current.has(story.id)) return;
+    storyLikeBusyRef.current.add(story.id);
     const currentlyLiked = likedStoryIds.has(story.id);
     const prevLikesCount = Math.max(0, story.likesCount ?? 0);
 
@@ -500,6 +502,8 @@ export function FeedPage({
         title: 'Could not update story like',
         description: formatUserFriendlyError(err),
       });
+    } finally {
+      storyLikeBusyRef.current.delete(story.id);
     }
   };
 
@@ -525,7 +529,9 @@ export function FeedPage({
 
     const authorGroups = Array.from(grouped.entries()).map(([authorId, items]) => {
       const chronological = [...items].sort(
-        (a, b) => (a.createdAt?.toMillis() || 0) - (b.createdAt?.toMillis() || 0)
+        (a, b) =>
+          (a.createdAt?.toMillis() ?? Number.MAX_SAFE_INTEGER) -
+          (b.createdAt?.toMillis() ?? Number.MAX_SAFE_INTEGER)
       );
       const latestStory = chronological[chronological.length - 1];
       const hasUnviewed = chronological.some((s) => !viewedStoryIds.has(s.id));
@@ -533,7 +539,7 @@ export function FeedPage({
         authorId,
         items: chronological,
         latestStory,
-        latestAt: latestStory.createdAt?.toMillis() || 0,
+        latestAt: latestStory.createdAt?.toMillis() ?? Number.MAX_SAFE_INTEGER,
         hasUnviewed,
         priority: getPriority(authorId, hasUnviewed),
       };
@@ -595,15 +601,15 @@ export function FeedPage({
       activeTab === 'following'
         ? combined.filter(
             (item) =>
-              followingIds.has(item.data.authorId) || item.data.authorId === profile?.uid
+              followingIds.has(item.data.authorId) || item.data.authorId === activeUid
           )
         : combined;
 
     if (activeTab === 'for-you') {
       const freshCutoffMs = Date.now() - 15 * 60 * 1000;
       return [...filtered].sort((a, b) => {
-        const timeA = a.data.createdAt?.toMillis() || 0;
-        const timeB = b.data.createdAt?.toMillis() || 0;
+        const timeA = a.data.createdAt?.toMillis() ?? Number.MAX_SAFE_INTEGER;
+        const timeB = b.data.createdAt?.toMillis() ?? Number.MAX_SAFE_INTEGER;
         const scoreA =
           (a.kind === 'post'
             ? a.data.likesCount * 2 + a.data.commentsCount * 3
@@ -618,9 +624,11 @@ export function FeedPage({
     }
 
     return [...filtered].sort(
-      (a, b) => (b.data.createdAt?.toMillis() || 0) - (a.data.createdAt?.toMillis() || 0)
+      (a, b) =>
+        (b.data.createdAt?.toMillis() ?? Number.MAX_SAFE_INTEGER) -
+        (a.data.createdAt?.toMillis() ?? Number.MAX_SAFE_INTEGER)
     );
-  }, [posts, polls, blockedSet, activeTab, followingIds, profile]);
+  }, [posts, polls, blockedSet, activeTab, followingIds, activeUid]);
 
   const firstName = profile?.fullName?.split(' ')[0] || 'Friend';
 
@@ -820,7 +828,7 @@ export function FeedPage({
                       No active stories right now
                     </p>
                     <p className="text-[11px] text-ink-muted">
-                      Share a 24-hour hostel photo or video with your friends.
+                      Share a 24-hour hostel photo with your friends.
                     </p>
                   </div>
                 </button>
@@ -957,8 +965,8 @@ export function FeedPage({
             </h2>
             <p className="mt-2 text-sm text-ink-muted max-w-md mx-auto">
               {activeTab === 'following'
-                ? 'Follow fellow hostel members in Explore to see their photographs, videos, polls, and updates here.'
-                : 'Share the very first photograph, video, poll, or hostel update with your peers.'}
+                ? 'Follow fellow hostel members in Explore to see their photographs, polls, and updates here.'
+                : 'Share the very first photograph, poll, or hostel update with your peers.'}
             </p>
             <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
               <button

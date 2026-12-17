@@ -25,6 +25,7 @@ import {
   APP_NOTIFICATION_SENDER_NAME,
   clearAllNotifications,
   deleteNotificationById,
+  isNotificationEnabledForPreferences,
   markAllNotificationsRead,
   markNotificationRead,
   normalizeNotificationType,
@@ -36,6 +37,7 @@ import {
   getPushSupportState,
   PushSupportState,
 } from '../services/fcmService';
+import { formatUserFriendlyError } from '../lib/firestoreError';
 import { useModalBackHandler } from '../lib/backNavigation';
 import { Avatar } from '../components/Avatar';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -110,7 +112,9 @@ export function NotificationsPage({
   const filteredItems = useMemo(() => {
     return notifications.filter((item) => {
       const canonical = normalizeNotificationType(item.type);
-      if (tab === 'unread') return !item.isRead;
+      if (tab === 'unread') {
+        return !item.isRead && isNotificationEnabledForPreferences(item.type, notificationPreferences);
+      }
       if (tab === 'requests') {
         return canonical === 'FRIEND_REQUEST' || canonical === 'FRIEND_REQUEST_ACCEPTED';
       }
@@ -126,9 +130,9 @@ export function NotificationsPage({
       }
       return true;
     });
-  }, [notifications, tab]);
+  }, [notifications, tab, notificationPreferences]);
 
-  const getTypeBadge = (type: NotificationItem['type']) => {
+  const getTypeBadge = (type: NotificationItem['type'], message?: string) => {
     const canonical = normalizeNotificationType(type);
     switch (canonical) {
       case 'NEW_MESSAGE':
@@ -137,12 +141,28 @@ export function NotificationsPage({
           bg: 'bg-accent',
           label: 'Message',
         };
-      case 'POST_LIKE':
+      case 'POST_LIKE': {
+        const reactionEmojis = ['❤️', '😂', '😮', '😢', '🤗'];
+        const matchedEmoji = message
+          ? reactionEmojis.find((emoji) => message.includes(emoji))
+          : undefined;
+        if (matchedEmoji) {
+          return {
+            icon: (
+              <span className="text-xs leading-none" aria-hidden="true">
+                {matchedEmoji}
+              </span>
+            ),
+            bg: 'bg-surface-hover border border-accent/40',
+            label: 'Reaction',
+          };
+        }
         return {
           icon: <Heart className="w-3.5 h-3.5 text-accent fill-accent" />,
           bg: 'bg-surface-hover border border-accent/40',
           label: 'Like',
         };
+      }
       case 'POST_COMMENT':
         return {
           icon: <MessageCircle className="w-3.5 h-3.5 text-accent" />,
@@ -194,8 +214,24 @@ export function NotificationsPage({
       await markAllNotificationsRead(notifications);
       playSound('ui-tap');
       showToast({ type: 'success', title: 'All notifications marked as read' });
-    } catch {
-      showToast({ type: 'error', title: 'Could not mark notifications as read' });
+    } catch (err) {
+      showToast({
+        type: 'error',
+        title: 'Could not mark notifications as read',
+        description: formatUserFriendlyError(err),
+      });
+    }
+  };
+
+  const handleMarkOneRead = async (id: string) => {
+    try {
+      await markNotificationRead(id);
+    } catch (err) {
+      showToast({
+        type: 'error',
+        title: 'Could not mark notification as read',
+        description: formatUserFriendlyError(err),
+      });
     }
   };
 
@@ -205,8 +241,12 @@ export function NotificationsPage({
       await clearAllNotifications(notifications);
       setConfirmClearOpen(false);
       showToast({ type: 'success', title: 'Notifications cleared' });
-    } catch {
-      showToast({ type: 'error', title: 'Could not clear notifications' });
+    } catch (err) {
+      showToast({
+        type: 'error',
+        title: 'Could not clear notifications',
+        description: formatUserFriendlyError(err),
+      });
     } finally {
       setClearingAll(false);
     }
@@ -215,8 +255,12 @@ export function NotificationsPage({
   const handleDeleteOne = async (id: string) => {
     try {
       await deleteNotificationById(id);
-    } catch {
-      showToast({ type: 'error', title: 'Could not remove notification' });
+    } catch (err) {
+      showToast({
+        type: 'error',
+        title: 'Could not remove notification',
+        description: formatUserFriendlyError(err),
+      });
     }
   };
 
@@ -242,8 +286,12 @@ export function NotificationsPage({
             ? `You and ${req.senderName} are now friends`
             : 'Friend request declined',
       });
-    } catch {
-      showToast({ type: 'error', title: 'Could not respond to friend request' });
+    } catch (err) {
+      showToast({
+        type: 'error',
+        title: 'Could not respond to friend request',
+        description: formatUserFriendlyError(err),
+      });
     } finally {
       setBusyRequestIds((prev) => {
         const next = new Set(prev);
@@ -275,7 +323,7 @@ export function NotificationsPage({
 
   const handleCardClick = (item: NotificationItem) => {
     if (!item.isRead) {
-      void markNotificationRead(item.id);
+      void handleMarkOneRead(item.id);
     }
     const canonical = normalizeNotificationType(item.type);
     if (canonical === 'IMPORTANT_APP_ANNOUNCEMENT') {
@@ -502,7 +550,7 @@ export function NotificationsPage({
         <div className="space-y-2.5">
           <div className="glass-card rounded-2xl divide-y divide-hairline overflow-hidden">
             {filteredItems.map((item) => {
-              const badge = getTypeBadge(item.type);
+              const badge = getTypeBadge(item.type, item.message);
               const canonical = normalizeNotificationType(item.type);
               const isAnnouncement = canonical === 'IMPORTANT_APP_ANNOUNCEMENT';
               return (
@@ -595,7 +643,7 @@ export function NotificationsPage({
                     {!item.isRead && (
                       <button
                         type="button"
-                        onClick={() => void markNotificationRead(item.id)}
+                        onClick={() => void handleMarkOneRead(item.id)}
                         title="Mark as read"
                         aria-label="Mark as read"
                         className="p-2 rounded-xl text-accent hover:bg-accent/15 transition-colors flex items-center gap-1"

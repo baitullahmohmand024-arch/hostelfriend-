@@ -3,55 +3,105 @@ import {
   deleteDoc,
   doc,
   getDocs,
-  increment,
   limit,
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
   Unsubscribe,
   where,
-  writeBatch,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
-import { handleFirestoreError, OperationType } from '../lib/firestoreError';
+import {
+  handleFirestoreError,
+  isPermissionDeniedError,
+  OperationType,
+} from '../lib/firestoreError';
 import { StoryItem, StoryLike, UserProfile } from '../types';
+import { sanitizeUsername } from '../utils/formatters';
+
+const MAX_STORY_MEDIA_URL_LENGTH = 500_000;
+
+function getPendingSafeMillis(ts?: { toMillis?: () => number } | null): number {
+  return ts && typeof ts.toMillis === 'function' ? ts.toMillis() : Number.MAX_SAFE_INTEGER;
+}
+
+function sanitizeStoryAuthor(author: UserProfile): {
+  authorUsername: string;
+  authorName: string;
+  authorAvatarUrl: string;
+} {
+  const cleanedUsername = sanitizeUsername(author.username || author.fullName || 'member');
+  const authorUsername = cleanedUsername.length >= 3 ? cleanedUsername : 'member';
+  const authorName = (author.fullName || '').trim().slice(0, 64) || authorUsername;
+  const authorAvatarUrl = (author.avatarUrl || '').slice(0, 32768);
+  return { authorUsername, authorName, authorAvatarUrl };
+}
 
 export async function createStory(params: {
   author: UserProfile;
   mediaUrl: string;
-  mediaType: 'image' | 'video';
+  mediaType?: 'image';
   caption?: string;
 }): Promise<StoryItem> {
+  if (params.mediaType && params.mediaType !== 'image') {
+    throw new Error('Video uploads are currently disabled. Please select a photo instead.');
+  }
+
+  const trimmedUrl = (params.mediaUrl || '').trim();
+  if (!trimmedUrl) {
+    throw new Error('Please choose a photo before sharing your story.');
+  }
+  if (trimmedUrl.length > MAX_STORY_MEDIA_URL_LENGTH) {
+    throw new Error(
+      'This photo is too large to save after compression. Please choose a smaller image.'
+    );
+  }
+
   const storyRef = doc(collection(db, 'stories'));
   const expiresAtDate = new Date(Date.now() + 24 * 60 * 60 * 1000);
   const expiresAt = Timestamp.fromDate(expiresAtDate);
+  const { authorUsername, authorName, authorAvatarUrl } = sanitizeStoryAuthor(params.author);
 
-  const payload = {
+  const legacyPayload = {
     id: storyRef.id,
     authorId: params.author.uid,
-    authorUsername: params.author.username,
-    authorName: params.author.fullName,
-    authorAvatarUrl: (params.author.avatarUrl || '').slice(0, 32768),
-    mediaUrl: params.mediaUrl.slice(0, 500000),
-    mediaType: params.mediaType,
+    authorUsername,
+    authorName,
+    authorAvatarUrl,
+    mediaUrl: trimmedUrl,
+    mediaType: 'image' as const,
     caption: (params.caption || '').trim().slice(0, 280),
     visibility: 'public' as const,
-    likesCount: 0,
     createdAt: serverTimestamp(),
     expiresAt,
   };
 
+  const fullPayload = {
+    ...legacyPayload,
+    likesCount: 0,
+  };
+
   try {
-    await setDoc(storyRef, payload);
+    await setDoc(storyRef, fullPayload);
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `stories/${storyRef.id}`);
+    if (isPermissionDeniedError(error)) {
+      // Retry with the exact 11-field legacy schema when live Firestore rules do not allow likesCount yet
+      try {
+        await setDoc(storyRef, legacyPayload);
+      } catch (legacyError) {
+        handleFirestoreError(legacyError, OperationType.WRITE, `stories/${storyRef.id}`);
+      }
+    } else {
+      handleFirestoreError(error, OperationType.WRITE, `stories/${storyRef.id}`);
+    }
   }
 
   return {
-    ...payload,
+    ...fullPayload,
     createdAt: Timestamp.now(),
   };
 }
@@ -61,13 +111,14 @@ export async function fetchActiveStories(maxCount = 50): Promise<StoryItem[]> {
     const q = query(
       collection(db, 'stories'),
       orderBy('createdAt', 'desc'),
-      limit(Math.min(50, maxCount))
+      limit(Math.min(50, Math.max(1, maxCount)))
     );
     const snap = await getDocs(q);
     const nowMs = Date.now();
     return snap.docs
       .map((d) => d.data() as StoryItem)
-      .filter((story) => !story.expiresAt || story.expiresAt.toMillis() > nowMs);
+      .filter((story) => !story.expiresAt || story.expiresAt.toMillis() > nowMs)
+      .sort((a, b) => getPendingSafeMillis(b.createdAt) - getPendingSafeMillis(a.createdAt));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'stories');
   }
@@ -88,11 +139,14 @@ export function subscribeActiveStories(
       const nowMs = Date.now();
       const items = snap.docs
         .map((d) => d.data() as StoryItem)
-        .filter((story) => !story.expiresAt || story.expiresAt.toMillis() > nowMs);
+        .filter((story) => !story.expiresAt || story.expiresAt.toMillis() > nowMs)
+        .sort((a, b) => getPendingSafeMillis(b.createdAt) - getPendingSafeMillis(a.createdAt));
       callback(items);
     },
-    () => {
-      // Keep existing stories on transient listener errors
+    (error) => {
+      if (!isPermissionDeniedError(error)) {
+        console.warn('Stories listener error:', error);
+      }
     }
   );
 }
@@ -101,13 +155,16 @@ export function subscribeUserLikedStoryIds(
   uid: string,
   callback: (likedIds: Set<string>) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'storyLikes'), where('userId', '==', uid));
+  const q = query(collection(db, 'storyLikes'), where('userId', '==', uid), limit(200));
   return onSnapshot(
     q,
     (snap) => {
       callback(new Set(snap.docs.map((d) => d.data().storyId as string)));
     },
-    () => {
+    (error) => {
+      if (!isPermissionDeniedError(error)) {
+        console.warn('Story likes listener error:', error);
+      }
       callback(new Set());
     }
   );
@@ -121,32 +178,53 @@ export async function toggleLikeStory(
   const likeId = `${story.id}_${actor.uid}`;
   const likeRef = doc(db, 'storyLikes', likeId);
   const storyRef = doc(db, 'stories', story.id);
-  const batch = writeBatch(db);
-
-  if (currentlyLiked) {
-    batch.delete(likeRef);
-    batch.update(storyRef, {
-      likesCount: increment(-1),
-    });
-  } else {
-    batch.set(likeRef, {
-      id: likeId,
-      storyId: story.id,
-      storyAuthorId: story.authorId,
-      userId: actor.uid,
-      userUsername: actor.username,
-      userName: actor.fullName,
-      userAvatarUrl: (actor.avatarUrl || '').slice(0, 32768),
-      createdAt: serverTimestamp(),
-    });
-    batch.update(storyRef, {
-      likesCount: increment(1),
-    });
-  }
+  const { authorUsername, authorName, authorAvatarUrl } = sanitizeStoryAuthor(actor);
 
   try {
-    await batch.commit();
+    await runTransaction(db, async (tx) => {
+      const [storySnap, likeSnap] = await Promise.all([tx.get(storyRef), tx.get(likeRef)]);
+      if (!storySnap.exists()) {
+        throw new Error('This story is no longer available.');
+      }
+
+      const storyData = storySnap.data() as Partial<StoryItem>;
+      const existingLikes =
+        typeof storyData.likesCount === 'number' && Number.isFinite(storyData.likesCount)
+          ? Math.max(0, storyData.likesCount)
+          : 0;
+
+      if (currentlyLiked) {
+        if (!likeSnap.exists()) return;
+        tx.delete(likeRef);
+        tx.update(storyRef, {
+          likesCount: existingLikes >= 1 ? existingLikes - 1 : 0,
+        });
+      } else {
+        if (likeSnap.exists()) return;
+        tx.set(likeRef, {
+          id: likeId,
+          storyId: story.id,
+          storyAuthorId: story.authorId,
+          userId: actor.uid,
+          userUsername: authorUsername,
+          userName: authorName,
+          userAvatarUrl: authorAvatarUrl,
+          createdAt: serverTimestamp(),
+        });
+        tx.update(storyRef, {
+          likesCount: existingLikes + 1,
+        });
+      }
+    });
   } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      throw new Error(
+        'Story likes require the updated Firestore security rules to be published first.'
+      );
+    }
+    if (error instanceof Error && error.message === 'This story is no longer available.') {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.WRITE, `storyLikes/${likeId}`);
   }
 }
@@ -165,7 +243,7 @@ export async function fetchStoryLikers(
     return snap.docs
       .map((d) => d.data() as StoryLike)
       .filter((item) => item.storyId === storyId)
-      .sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+      .sort((a, b) => getPendingSafeMillis(b.createdAt) - getPendingSafeMillis(a.createdAt));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'storyLikes');
   }

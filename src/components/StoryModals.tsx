@@ -3,7 +3,6 @@ import {
   AlertCircle,
   ChevronLeft,
   ChevronRight,
-  Film,
   Heart,
   ImageOff,
   ImagePlus,
@@ -21,6 +20,8 @@ import {
 import { StoryItem, StoryLike, UserProfile } from '../types';
 import { createStory, deleteStory, fetchStoryLikers } from '../services/storyService';
 import {
+  checkStorageBucketAvailable,
+  checkVercelBlobAvailable,
   formatBytes,
   formatEta,
   formatSpeed,
@@ -58,12 +59,14 @@ export function AddStoryModal({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cancelUploadRef = useRef<(() => void) | null>(null);
   const preparePromiseRef = useRef<Promise<PreparedMedia | null> | null>(null);
+  const prepareErrorRef = useRef<unknown>(null);
+  const activePreviewUrlRef = useRef('');
+  const activePreparedRef = useRef<PreparedMedia | null>(null);
   const pickGenRef = useRef(0);
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [preparedMedia, setPreparedMedia] = useState<PreparedMedia | null>(null);
   const [preparing, setPreparing] = useState(false);
-  const [mediaType, setMediaType] = useState<'image' | 'video'>('image');
   const [previewUrl, setPreviewUrl] = useState('');
   const [caption, setCaption] = useState('');
   const [uploading, setUploading] = useState(false);
@@ -71,28 +74,34 @@ export function AddStoryModal({
   const [phaseLabel, setPhaseLabel] = useState('Publishing story...');
   const [errorMsg, setErrorMsg] = useState('');
 
+  const revokeTrackedUrls = useCallback(() => {
+    const activePreview = activePreviewUrlRef.current;
+    const activePrepared = activePreparedRef.current;
+    if (activePreview) {
+      URL.revokeObjectURL(activePreview);
+      activePreviewUrlRef.current = '';
+    }
+    if (activePrepared?.previewUrl && activePrepared.previewUrl !== activePreview) {
+      URL.revokeObjectURL(activePrepared.previewUrl);
+    }
+    if (activePrepared?.thumbnailPreviewUrl) {
+      URL.revokeObjectURL(activePrepared.thumbnailPreviewUrl);
+    }
+    activePreparedRef.current = null;
+  }, []);
+
   useEffect(() => {
     return () => {
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
-      if (preparedMedia?.previewUrl && preparedMedia.previewUrl !== previewUrl) {
-        URL.revokeObjectURL(preparedMedia.previewUrl);
-      }
-      if (preparedMedia?.thumbnailPreviewUrl) {
-        URL.revokeObjectURL(preparedMedia.thumbnailPreviewUrl);
-      }
+      cancelUploadRef.current?.();
+      revokeTrackedUrls();
     };
-  }, [previewUrl, preparedMedia]);
+  }, [revokeTrackedUrls]);
 
   const clearSelection = useCallback(() => {
     pickGenRef.current += 1;
     preparePromiseRef.current = null;
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    if (preparedMedia?.previewUrl && preparedMedia.previewUrl !== previewUrl) {
-      URL.revokeObjectURL(preparedMedia.previewUrl);
-    }
-    if (preparedMedia?.thumbnailPreviewUrl) {
-      URL.revokeObjectURL(preparedMedia.thumbnailPreviewUrl);
-    }
+    prepareErrorRef.current = null;
+    revokeTrackedUrls();
     setSelectedFile(null);
     setPreparedMedia(null);
     setPreparing(false);
@@ -100,7 +109,7 @@ export function AddStoryModal({
     setTelemetry(null);
     setErrorMsg('');
     if (fileInputRef.current) fileInputRef.current.value = '';
-  }, [previewUrl, preparedMedia]);
+  }, [revokeTrackedUrls]);
 
   const resetAndClose = useCallback(() => {
     if (uploading) return;
@@ -131,31 +140,29 @@ export function AddStoryModal({
 
     const validation = validateMediaFile(file, maxUploadSizeMB);
     if (!validation.valid || !validation.mediaType) {
-      setErrorMsg(validation.error || 'Please choose a photo or short video.');
+      setErrorMsg(validation.error || 'Please choose a valid photo (JPG, PNG, WebP, or GIF).');
       if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
 
     const gen = ++pickGenRef.current;
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    if (preparedMedia?.previewUrl && preparedMedia.previewUrl !== previewUrl) {
-      URL.revokeObjectURL(preparedMedia.previewUrl);
-    }
-    if (preparedMedia?.thumbnailPreviewUrl) {
-      URL.revokeObjectURL(preparedMedia.thumbnailPreviewUrl);
-    }
+    prepareErrorRef.current = null;
+    revokeTrackedUrls();
 
     const immediatePreview = URL.createObjectURL(file);
+    activePreviewUrlRef.current = immediatePreview;
+    activePreparedRef.current = null;
     setSelectedFile(file);
     setPreparedMedia(null);
-    setMediaType(validation.mediaType);
     setPreviewUrl(immediatePreview);
     setPreparing(true);
     setTelemetry(null);
 
     const prepPromise = prepareMediaForUpload(file, {
       folder: 'posts',
+      maxDimension: 1080,
       quality: 0.8,
+      precomputeDirectDataUrl: true,
     })
       .then((prepared) => {
         if (pickGenRef.current !== gen) {
@@ -163,13 +170,18 @@ export function AddStoryModal({
           if (prepared.thumbnailPreviewUrl) URL.revokeObjectURL(prepared.thumbnailPreviewUrl);
           return null;
         }
+        activePreparedRef.current = prepared;
         setPreparedMedia(prepared);
         setPreparing(false);
         return prepared;
       })
-      .catch(() => {
+      .catch((err) => {
         if (pickGenRef.current === gen) {
+          prepareErrorRef.current = err;
           setPreparing(false);
+          setErrorMsg(
+            formatUserFriendlyError(err, 'Could not prepare this photo. Please try another one.')
+          );
         }
         return null;
       });
@@ -183,14 +195,15 @@ export function AddStoryModal({
 
   const handlePublish = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (uploading) return;
     if (!selectedFile) {
-      setErrorMsg('Please select a photo or video from your gallery.');
+      setErrorMsg('Please select a photo from your gallery.');
       return;
     }
 
     setUploading(true);
     setErrorMsg('');
-    setPhaseLabel('Preparing media...');
+    setPhaseLabel('Preparing photo...');
     setTelemetry({
       phase: 'preparing',
       bytesTransferred: 0,
@@ -207,41 +220,64 @@ export function AddStoryModal({
       if (!prepared && preparePromiseRef.current) {
         prepared = await preparePromiseRef.current;
       }
+      if (!prepared && prepareErrorRef.current) {
+        throw prepareErrorRef.current;
+      }
 
-      const fileToUpload = prepared?.uploadFile || selectedFile;
-      const precomputedDataUrl = prepared?.directDataUrl;
+      const [blobAvailable, bucketAvailable] = prepared?.directDataUrl
+        ? await Promise.all([checkVercelBlobAvailable(), checkStorageBucketAvailable()])
+        : [true, true];
 
-      setPhaseLabel('Uploading to cloud...');
-      const { promise, cancel } = startResumableUpload({
-        file: fileToUpload,
-        folder: 'posts',
-        userId: profile.uid,
-        precomputedDataUrl,
-        onProgress: (nextTelemetry) => {
-          setTelemetry(nextTelemetry);
-          if (nextTelemetry.phase === 'paused-offline') {
-            setPhaseLabel('Paused (offline) — waiting for connection...');
-          } else if (nextTelemetry.phase === 'retrying') {
-            setPhaseLabel(`Retrying upload (attempt ${nextTelemetry.attempt})...`);
-          } else if (nextTelemetry.phase === 'verifying') {
-            setPhaseLabel('Finalizing upload...');
-          } else if (nextTelemetry.phase === 'completed') {
-            setPhaseLabel('Publishing story...');
-          } else {
-            setPhaseLabel('Uploading to cloud...');
-          }
-        },
-      });
+      let mediaUrl: string;
+      if (!blobAvailable && !bucketAvailable && prepared?.directDataUrl) {
+        mediaUrl = prepared.directDataUrl;
+        setTelemetry({
+          phase: 'completed',
+          bytesTransferred: prepared.optimizedSize,
+          totalBytes: prepared.optimizedSize,
+          percent: 90,
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+          elapsedMs: 0,
+          attempt: 1,
+        });
+      } else {
+        const fileToUpload = prepared?.uploadFile || selectedFile;
+        const precomputedDataUrl = prepared?.directDataUrl;
 
-      cancelUploadRef.current = cancel;
-      const uploadResult = await promise;
-      cancelUploadRef.current = null;
+        setPhaseLabel('Uploading photo...');
+        const { promise, cancel } = startResumableUpload({
+          file: fileToUpload,
+          folder: 'posts',
+          userId: profile.uid,
+          precomputedDataUrl,
+          onProgress: (nextTelemetry) => {
+            setTelemetry(nextTelemetry);
+            if (nextTelemetry.phase === 'paused-offline') {
+              setPhaseLabel('Paused (offline) — waiting for connection...');
+            } else if (nextTelemetry.phase === 'retrying') {
+              setPhaseLabel(`Retrying upload (attempt ${nextTelemetry.attempt})...`);
+            } else if (nextTelemetry.phase === 'verifying') {
+              setPhaseLabel('Finalizing upload...');
+            } else if (nextTelemetry.phase === 'completed') {
+              setPhaseLabel('Publishing story...');
+            } else {
+              setPhaseLabel('Uploading photo...');
+            }
+          },
+        });
+
+        cancelUploadRef.current = cancel;
+        const uploadResult = await promise;
+        cancelUploadRef.current = null;
+        mediaUrl = uploadResult.downloadUrl;
+      }
 
       setPhaseLabel('Saving story...');
       const created = await createStory({
         author: profile,
-        mediaUrl: uploadResult.downloadUrl,
-        mediaType,
+        mediaUrl,
+        mediaType: 'image',
         caption,
       });
 
@@ -260,8 +296,9 @@ export function AddStoryModal({
       cancelUploadRef.current = null;
       if (err instanceof UploadCancelledError) {
         setTelemetry(null);
-        setErrorMsg('Upload cancelled. Your selected media and caption are still ready.');
+        setErrorMsg('Upload cancelled. Your selected photo and caption are still ready.');
       } else {
+        console.error('[StoryModals] Failed to publish story:', err);
         setErrorMsg(formatUserFriendlyError(err, 'Could not publish your story.'));
       }
     } finally {
@@ -270,12 +307,6 @@ export function AddStoryModal({
   };
 
   const progressPercent = telemetry ? Math.max(4, telemetry.percent) : 0;
-  const durationLabel =
-    preparedMedia?.durationSeconds && Number.isFinite(preparedMedia.durationSeconds)
-      ? `${Math.floor(preparedMedia.durationSeconds / 60)}:${String(
-          Math.round(preparedMedia.durationSeconds % 60)
-        ).padStart(2, '0')}`
-      : null;
 
   return (
     <div
@@ -322,28 +353,21 @@ export function AddStoryModal({
                 <ImagePlus className="w-6 h-6" />
               </div>
               <p className="mt-4 font-display text-sm font-semibold text-ink">
-                Choose Photo or Video
+                Choose Photo
               </p>
               <p className="mt-1.5 text-xs text-ink-muted leading-relaxed">
-                JPG, PNG, WebP, GIF, MP4, WebM or MOV · Up to {maxUploadSizeMB} MB
+                JPG, PNG, WebP, or GIF · Up to {maxUploadSizeMB} MB
               </p>
-              <div className="mt-4 flex items-center justify-center gap-4 text-[11px] font-medium text-accent">
+              <div className="mt-4 flex items-center justify-center text-[11px] font-medium text-accent">
                 <span className="inline-flex items-center gap-1.5">
                   <ImagePlus className="w-3.5 h-3.5" />
                   Photo Story
-                </span>
-                <span aria-hidden="true" className="text-white/25">
-                  ·
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <Film className="w-3.5 h-3.5" />
-                  Video Story
                 </span>
               </div>
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
+                accept="image/jpeg,image/png,image/webp,image/gif"
                 onChange={handleFilePick}
                 className="sr-only"
               />
@@ -351,23 +375,11 @@ export function AddStoryModal({
           ) : (
             <div className="space-y-2.5">
               <div className="relative rounded-2xl overflow-hidden bg-canvas border border-accent/30 aspect-[4/5] max-h-[320px] mx-auto flex items-center justify-center">
-                {mediaType === 'video' ? (
-                  <video
-                    src={previewUrl}
-                    controls
-                    autoPlay
-                    muted
-                    loop
-                    playsInline
-                    className="w-full h-full object-contain"
-                  />
-                ) : (
-                  <img
-                    src={previewUrl}
-                    alt="Story preview"
-                    className="w-full h-full object-cover"
-                  />
-                )}
+                <img
+                  src={previewUrl}
+                  alt="Story preview"
+                  className="w-full h-full object-cover"
+                />
 
                 {/* Author overlay preview so user sees how their story header will appear */}
                 <div className="pointer-events-none absolute top-0 inset-x-0 p-3 bg-gradient-to-b from-black/75 via-black/30 to-transparent flex items-center gap-2">
@@ -389,7 +401,7 @@ export function AddStoryModal({
                       <input
                         ref={fileInputRef}
                         type="file"
-                        accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
+                        accept="image/jpeg,image/png,image/webp,image/gif"
                         onChange={handleFilePick}
                         className="sr-only"
                       />
@@ -397,7 +409,7 @@ export function AddStoryModal({
                     <button
                       type="button"
                       onClick={clearSelection}
-                      aria-label="Remove selected media"
+                      aria-label="Remove selected photo"
                       className="min-h-[34px] px-3 py-1.5 rounded-xl bg-black/80 border border-white/25 text-xs font-medium text-white hover:border-rose-400/60 hover:text-rose-300 backdrop-blur-sm"
                     >
                       Remove
@@ -409,9 +421,8 @@ export function AddStoryModal({
               {selectedFile && (
                 <div className="flex items-center justify-between text-[11px] text-ink-muted px-1">
                   <span>
-                    {mediaType === 'video' ? 'Video' : 'Image'}
+                    Photo
                     {preparedMedia?.formatLabel ? ` · ${preparedMedia.formatLabel}` : ''}
-                    {durationLabel ? ` · ${durationLabel}` : ''}
                   </span>
                   <span className="font-mono tabular-nums">
                     {preparing
@@ -467,15 +478,19 @@ export function AddStoryModal({
                     ? `${formatSpeed(telemetry.speedBytesPerSec)}${
                         telemetry.etaSeconds ? ` · ${formatEta(telemetry.etaSeconds)}` : ''
                       }`
-                    : 'Uploading media...'}
+                    : telemetry?.phase === 'completed'
+                    ? 'Saving story...'
+                    : 'Uploading photo...'}
                 </span>
-                <button
-                  type="button"
-                  onClick={handleCancelUpload}
-                  className="text-rose-400 hover:text-rose-300 font-semibold shrink-0"
-                >
-                  Cancel upload
-                </button>
+                {telemetry?.phase !== 'completed' && (
+                  <button
+                    type="button"
+                    onClick={handleCancelUpload}
+                    className="text-rose-400 hover:text-rose-300 font-semibold shrink-0"
+                  >
+                    Cancel upload
+                  </button>
+                )}
               </div>
             </div>
           )}

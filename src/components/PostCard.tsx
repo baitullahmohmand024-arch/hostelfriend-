@@ -19,6 +19,7 @@ import { addComment, deleteComment, fetchComments } from '../services/postServic
 import { parseLegacyPollPost } from '../services/pollService';
 import {
   cancelOrRemoveFriendRequest,
+  createAppNotification,
   getFriendRequestId,
   respondToFriendRequest,
   sendFriendRequest,
@@ -32,7 +33,7 @@ import { ReactionControl, ReactionSummaryTrigger } from './ReactionControl';
 import { ReactionDetailsModal } from './ReactionDetailsModal';
 import { ReportModal } from './ReportModal';
 import { SharePostModal } from './SharePostModal';
-import { formatUserFriendlyError } from '../lib/firestoreError';
+import { formatUserFriendlyError, isPermissionDeniedError } from '../lib/firestoreError';
 import { playSound } from '../utils/soundVfx';
 
 interface PostCardProps {
@@ -292,14 +293,35 @@ export function PostCard({
         if (!isFollowingAuthor) {
           await followUser(currentUser, post.authorId, { skipNotification: true });
         }
-        await sendFriendRequest(currentUser, {
-          uid: post.authorId,
-          username: post.authorUsername,
-          fullName: post.authorName,
-          avatarUrl: post.authorAvatarUrl,
-        });
-        playSound('follow');
-        showToast({ type: 'success', title: `Follow request sent to ${post.authorName}` });
+        try {
+          await sendFriendRequest(currentUser, {
+            uid: post.authorId,
+            username: post.authorUsername,
+            fullName: post.authorName,
+            avatarUrl: post.authorAvatarUrl,
+          });
+          playSound('follow');
+          showToast({ type: 'success', title: `Follow request sent to ${post.authorName}` });
+        } catch (reqErr) {
+          if (isPermissionDeniedError(reqErr)) {
+            void createAppNotification({
+              recipientId: post.authorId,
+              actor: currentUser,
+              type: 'NEW_FOLLOWER',
+              title: 'New Follower',
+              body: `${currentUser.fullName} started following you.`,
+              message: 'started following you.',
+              actionUrl: `/?view=profile&uid=${encodeURIComponent(currentUser.uid)}`,
+              dedupeKey: `follow:${currentUser.uid}:${post.authorId}`,
+            }).catch((notifErr) => {
+              console.warn('Follow notification skipped:', notifErr);
+            });
+            playSound('follow');
+            showToast({ type: 'success', title: `Following ${post.authorName}` });
+          } else {
+            throw reqErr;
+          }
+        }
       }
     } catch (err) {
       showToast({

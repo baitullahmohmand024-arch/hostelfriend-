@@ -6,6 +6,8 @@ import { AspectRatioType, MediaType } from '../types';
 
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 const ALLOWED_VIDEO_TYPES = ['video/mp4', 'video/webm', 'video/quicktime'];
+export const VIDEO_UPLOADS_DISABLED_MESSAGE =
+  'Video uploads are currently disabled. Please choose a photo instead.';
 
 const EXT_TO_MIME: Record<string, string> = {
   jpg: 'image/jpeg',
@@ -13,6 +15,8 @@ const EXT_TO_MIME: Record<string, string> = {
   png: 'image/png',
   webp: 'image/webp',
   gif: 'image/gif',
+  heic: 'image/heic',
+  heif: 'image/heif',
   mp4: 'video/mp4',
   m4v: 'video/mp4',
   webm: 'video/webm',
@@ -91,22 +95,38 @@ export function inferMimeType(file: File): string {
 export function validateMediaFile(
   file: File,
   maxSizeMB: number
-): { valid: boolean; mediaType?: 'image' | 'video'; mimeType?: string; error?: string } {
+): { valid: boolean; mediaType?: 'image'; mimeType?: string; error?: string } {
   const mimeType = inferMimeType(file);
+  const rawType = (file.type || '').toLowerCase().trim();
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
   const isImage = ALLOWED_IMAGE_TYPES.includes(mimeType);
-  const isVideo = ALLOWED_VIDEO_TYPES.includes(mimeType);
+  const isVideo = ALLOWED_VIDEO_TYPES.includes(mimeType) || rawType.startsWith('video/');
 
-  if (!isImage && !isVideo) {
+  if (isVideo) {
     return {
       valid: false,
-      error: 'Unsupported format. Please upload JPG, PNG, WebP, GIF, MP4, WebM, or MOV files.',
+      error: VIDEO_UPLOADS_DISABLED_MESSAGE,
+    };
+  }
+
+  if (mimeType === 'image/heic' || mimeType === 'image/heif' || ext === 'heic' || ext === 'heif') {
+    return {
+      valid: false,
+      error: 'HEIC/HEIF photos are not supported directly. Please convert to JPG or PNG and try again.',
+    };
+  }
+
+  if (!isImage) {
+    return {
+      valid: false,
+      error: 'Unsupported format. Please upload a JPG, PNG, WebP, or GIF photo.',
     };
   }
 
   if (file.size <= 0) {
     return {
       valid: false,
-      error: 'The selected file appears empty. Please choose another file.',
+      error: 'The selected photo appears empty. Please choose another file.',
     };
   }
 
@@ -114,13 +134,13 @@ export function validateMediaFile(
   if (file.size > maxBytes) {
     return {
       valid: false,
-      error: `File exceeds the ${maxSizeMB} MB upload limit. Please select a smaller file.`,
+      error: `Photo exceeds the ${maxSizeMB} MB upload limit. Please select a smaller file.`,
     };
   }
 
   return {
     valid: true,
-    mediaType: isVideo ? 'video' : 'image',
+    mediaType: 'image',
     mimeType,
   };
 }
@@ -277,15 +297,12 @@ async function encodeCanvasUnderBudget(
   let workingCanvas = sourceCanvas;
   let bestBlob: Blob | null = initialBlob ?? null;
 
-  const qualitySteps = [
-    Math.min(0.74, initialQuality),
-    0.62,
-  ];
+  const qualitySteps = [Math.min(0.74, initialQuality), 0.62, 0.52, 0.44];
 
   for (let i = 0; i < qualitySteps.length; i++) {
     const q = qualitySteps[i];
-    // Downscale by 0.72x on the second pass if still over budget — draws from already-resized canvas (very fast)
-    if (i > 0 && Math.max(workingCanvas.width, workingCanvas.height) > 640) {
+    // Downscale by 0.72x on subsequent passes when still over budget and larger than 400px
+    if (i > 0 && Math.max(workingCanvas.width, workingCanvas.height) > 400) {
       const nextCanvas = document.createElement('canvas');
       nextCanvas.width = Math.max(1, Math.round(workingCanvas.width * 0.72));
       nextCanvas.height = Math.max(1, Math.round(workingCanvas.height * 0.72));
@@ -304,23 +321,39 @@ async function encodeCanvasUnderBudget(
 
     const blob = await canvasToBlobAsync(workingCanvas, targetMime, q);
     if (blob) {
-      bestBlob = blob;
+      if (!bestBlob || blob.size < bestBlob.size) {
+        bestBlob = blob;
+      }
       if (blob.size <= maxBytes) break;
     }
   }
 
-  if (bestBlob && bestBlob.size > maxBytes && Math.max(workingCanvas.width, workingCanvas.height) > 480) {
+  for (const targetDim of [360, 320]) {
+    if (!bestBlob || bestBlob.size <= maxBytes) break;
+    const currentMax = Math.max(workingCanvas.width, workingCanvas.height);
+    if (currentMax <= targetDim) continue;
     const finalCanvas = document.createElement('canvas');
-    const scale = 480 / Math.max(workingCanvas.width, workingCanvas.height);
+    const scale = targetDim / currentMax;
     finalCanvas.width = Math.max(1, Math.round(workingCanvas.width * scale));
     finalCanvas.height = Math.max(1, Math.round(workingCanvas.height * scale));
     const finalCtx = finalCanvas.getContext('2d');
     if (finalCtx) {
+      finalCtx.imageSmoothingEnabled = true;
+      finalCtx.imageSmoothingQuality = 'medium';
       finalCtx.drawImage(workingCanvas, 0, 0, finalCanvas.width, finalCanvas.height);
-      const smallBlob = await canvasToBlobAsync(finalCanvas, targetMime, 0.56);
+      const smallBlob = await canvasToBlobAsync(finalCanvas, targetMime, 0.4);
       finalCanvas.width = 0;
       finalCanvas.height = 0;
-      if (smallBlob) bestBlob = smallBlob;
+      if (smallBlob && smallBlob.size < bestBlob.size) {
+        bestBlob = smallBlob;
+      }
+    }
+  }
+
+  if (bestBlob && bestBlob.size > maxBytes) {
+    const lowQualityBlob = await canvasToBlobAsync(workingCanvas, targetMime, 0.36);
+    if (lowQualityBlob && lowQualityBlob.size < bestBlob.size) {
+      bestBlob = lowQualityBlob;
     }
   }
 
@@ -1206,12 +1239,8 @@ export async function prepareMediaForUpload(
   } = {}
 ): Promise<PreparedMedia> {
   const mimeType = inferMimeType(file);
-  if (ALLOWED_VIDEO_TYPES.includes(mimeType)) {
-    return prepareVideoForUpload(file, {
-      maxDurationSeconds: options.maxVideoDurationSeconds ?? MAX_VIDEO_CLIP_SECONDS,
-      onProgress: options.onVideoProgress,
-      signal: options.signal,
-    });
+  if (ALLOWED_VIDEO_TYPES.includes(mimeType) || (file.type || '').toLowerCase().startsWith('video/')) {
+    throw new Error(VIDEO_UPLOADS_DISABLED_MESSAGE);
   }
   return prepareImageForUpload(file, options);
 }
@@ -1247,7 +1276,7 @@ function writeSessionBucketCache(available: boolean, checkedAt: number): void {
 }
 
 /**
- * Fast cached 1.0s probe to verify whether Firebase Cloud Storage bucket is initialized.
+ * Fast cached 2.0s probe to verify whether Firebase Cloud Storage bucket is initialized.
  * Deduplicated and cached in sessionStorage so repeat uploads start in 0ms.
  */
 export async function checkStorageBucketAvailable(forceRefresh = false): Promise<boolean> {
@@ -1273,7 +1302,7 @@ export async function checkStorageBucketAvailable(forceRefresh = false): Promise
 
   inFlightBucketProbe = (async () => {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 1000);
+    const timeout = setTimeout(() => controller.abort(), 2000);
     try {
       const res = await fetch(
         `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(bucket)}/o?maxResults=1`,
@@ -1283,7 +1312,7 @@ export async function checkStorageBucketAvailable(forceRefresh = false): Promise
       writeSessionBucketCache(available, Date.now());
       return available;
     } catch {
-      return true;
+      return false;
     } finally {
       clearTimeout(timeout);
       inFlightBucketProbe = null;
@@ -1543,193 +1572,16 @@ export function startResumableUpload(options: {
     const contentType = inferMimeType(file) || 'application/octet-stream';
     const overallStartedAt = performance.now();
 
-    if (contentType.startsWith('video/')) {
-      const checkedDuration = await readVideoDurationQuick(file);
-      if (checkedDuration !== null && checkedDuration > MAX_VIDEO_CLIP_SECONDS + 0.6) {
-        throw new Error(
-          `Only clips up to ${MAX_VIDEO_CLIP_SECONDS} seconds can be uploaded. Please re-select the video so the first ${MAX_VIDEO_CLIP_SECONDS}s clip can be prepared.`
-        );
-      }
+    if (contentType.startsWith('video/') || (file.type || '').toLowerCase().startsWith('video/')) {
+      throw new Error(VIDEO_UPLOADS_DISABLED_MESSAGE);
     }
-
-    const uploadViaServerMedia = (): Promise<
-      { ok: true; result: UploadResult } | { ok: false; fallback: boolean; error?: Error }
-    > => {
-      return new Promise((resolve) => {
-        if (cancelled) {
-          resolve({ ok: false, fallback: false, error: new UploadCancelledError() });
-          return;
-        }
-        const xhr = new XMLHttpRequest();
-        activeXhr = xhr;
-        const samples: { t: number; bytes: number }[] = [{ t: performance.now(), bytes: 0 }];
-
-        const emitXhr = (phase: UploadPhase, transferred: number, total: number) => {
-          if (!onProgress) return;
-          const now = performance.now();
-          const safeTotal = Math.max(total, file.size, 1);
-          const percent = Math.min(100, Math.max(0, Math.round((transferred / safeTotal) * 100)));
-          const windowCutoff = now - 3000;
-          while (samples.length > 1 && samples[0].t < windowCutoff) {
-            samples.shift();
-          }
-          const oldest = samples[0];
-          const dtSec = Math.max(0.25, (now - oldest.t) / 1000);
-          const dBytes = Math.max(0, transferred - oldest.bytes);
-          const speedBytesPerSec = transferred > 0 ? Math.round(dBytes / dtSec) : 0;
-          const remaining = Math.max(0, safeTotal - transferred);
-          const etaSeconds =
-            speedBytesPerSec > 256 && remaining > 0
-              ? Math.max(1, Math.ceil(remaining / speedBytesPerSec))
-              : null;
-
-          onProgress({
-            phase,
-            bytesTransferred: transferred,
-            totalBytes: safeTotal,
-            percent,
-            speedBytesPerSec,
-            etaSeconds,
-            elapsedMs: Math.round(now - overallStartedAt),
-            attempt: 1,
-          });
-        };
-
-        xhr.open('POST', resolveApiUrl(`/api/media/upload?filename=${encodeURIComponent(storagePath)}`));
-        xhr.setRequestHeader('Content-Type', contentType);
-        emitXhr('uploading', 0, file.size);
-
-        xhr.upload.onprogress = (evt) => {
-          if (cancelled) return;
-          const now = performance.now();
-          const loaded = evt.loaded;
-          const total = evt.lengthComputable ? evt.total : file.size;
-          samples.push({ t: now, bytes: loaded });
-          emitXhr(loaded >= total ? 'verifying' : 'uploading', loaded, total);
-        };
-
-        xhr.onabort = () => {
-          activeXhr = null;
-          resolve({ ok: false, fallback: false, error: new UploadCancelledError() });
-        };
-
-        xhr.onerror = () => {
-          activeXhr = null;
-          resolve({
-            ok: false,
-            fallback: true,
-            error: new Error('Network error while uploading media to server.'),
-          });
-        };
-
-        xhr.onload = () => {
-          activeXhr = null;
-          if (cancelled) {
-            resolve({ ok: false, fallback: false, error: new UploadCancelledError() });
-            return;
-          }
-          if (xhr.status >= 200 && xhr.status < 300) {
-            try {
-              const payload = JSON.parse(xhr.responseText) as {
-                url?: string;
-                pathname?: string;
-              };
-              if (!payload.url) {
-                resolve({ ok: false, fallback: true, error: new Error('Server upload response missing URL.') });
-                return;
-              }
-              const resolvedDownloadUrl =
-                isNativePlatform() && payload.url.startsWith('/')
-                  ? `${getApiBaseUrl()}${payload.url}`
-                  : payload.url;
-              emitXhr('completed', file.size, file.size);
-              resolve({
-                ok: true,
-                result: {
-                  downloadUrl: resolvedDownloadUrl,
-                  storagePath: payload.pathname || storagePath,
-                  bytesTransferred: file.size,
-                  elapsedMs: Math.max(1, Math.round(performance.now() - overallStartedAt)),
-                },
-              });
-              return;
-            } catch {
-              resolve({ ok: false, fallback: true, error: new Error('Invalid response from server media upload.') });
-              return;
-            }
-          }
-
-          if (xhr.status === 404 || xhr.status === 503) {
-            writeSessionServerMediaCache(false, Date.now());
-            resolve({ ok: false, fallback: true });
-            return;
-          }
-
-          let errMsg = `Video upload failed (${xhr.status}).`;
-          try {
-            const parsed = JSON.parse(xhr.responseText) as { error?: string };
-            if (parsed.error) errMsg = parsed.error;
-          } catch {
-            // ignore JSON parse failure
-          }
-          resolve({ ok: false, fallback: false, error: new Error(errMsg) });
-        };
-
-        xhr.send(file);
-      });
-    };
-
-    const readSmallVideoAsDataUrl = (): Promise<string> =>
-      new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-          if (typeof reader.result === 'string' && reader.result.length <= 480000) {
-            resolve(reader.result);
-          } else {
-            reject(new Error('Video file is too large for inline fallback.'));
-          }
-        };
-        reader.onerror = () => reject(new Error('Could not read video file.'));
-        reader.readAsDataURL(file);
-      });
 
     const directInlineFallback = async (): Promise<UploadResult> => {
       if (!contentType.startsWith('image/')) {
-        const serverMediaReady = await checkServerMediaAvailable(true);
-        if (serverMediaReady) {
-          const serverOutcome = await uploadViaServerMedia();
-          if (serverOutcome.ok === true) {
-            return serverOutcome.result;
-          }
-          if (!serverOutcome.fallback) {
-            throw serverOutcome.error || new Error('Video upload failed.');
-          }
-        }
-
-        if (file.size <= 350 * 1024) {
-          const videoDataUrl = await readSmallVideoAsDataUrl();
-          if (cancelled) throw new UploadCancelledError();
-          const elapsedMs = Math.max(1, Math.round(performance.now() - overallStartedAt));
-          onProgress?.({
-            phase: 'completed',
-            bytesTransferred: file.size,
-            totalBytes: file.size,
-            percent: 100,
-            speedBytesPerSec: Math.round(file.size / Math.max(0.02, elapsedMs / 1000)),
-            etaSeconds: 0,
-            elapsedMs,
-            attempt: 1,
-          });
-          return {
-            downloadUrl: videoDataUrl,
-            storagePath: `direct/${storagePath}`,
-            bytesTransferred: file.size,
-            elapsedMs,
-          };
-        }
-
         throw new Error(
-          'Video upload server is unavailable right now. Please try again in a moment or choose a shorter clip.'
+          contentType.startsWith('video/')
+            ? VIDEO_UPLOADS_DISABLED_MESSAGE
+            : 'Only JPG, PNG, WebP, or GIF photos can be uploaded.'
         );
       }
 
@@ -1741,6 +1593,10 @@ export function startResumableUpload(options: {
         const encoded = await encodeImageUnderByteBudget(file, budget.maxBytes, budget.maxDimension);
         dataUrl = encoded.dataUrl;
         bytesTransferred = encoded.file.size;
+      }
+
+      if (!dataUrl || dataUrl.length > budget.maxChars) {
+        throw new Error('This photo is still too large after compression. Please choose a smaller photo.');
       }
 
       if (cancelled) throw new UploadCancelledError();
@@ -1808,6 +1664,7 @@ export function startResumableUpload(options: {
           folder === 'avatars' ? '/api/avatar/upload' : '/api/upload'
         );
         xhr.open('POST', `${uploadEndpoint}?filename=${encodeURIComponent(storagePath)}`);
+        xhr.timeout = 15_000;
         xhr.setRequestHeader('Content-Type', contentType);
         emitXhr('uploading', 0, file.size);
 
@@ -1831,6 +1688,15 @@ export function startResumableUpload(options: {
             ok: false,
             fallback: true,
             error: new Error('Network error while uploading to Vercel Blob.'),
+          });
+        };
+
+        xhr.ontimeout = () => {
+          activeXhr = null;
+          resolve({
+            ok: false,
+            fallback: true,
+            error: new Error('Vercel Blob upload timed out.'),
           });
         };
 
@@ -1865,19 +1731,42 @@ export function startResumableUpload(options: {
             }
           }
 
-          if (xhr.status === 503 || xhr.status === 404) {
+          let errMsg = `Upload failed (${xhr.status}).`;
+          let errCode = '';
+          try {
+            const parsed = JSON.parse(xhr.responseText) as { error?: string; code?: string };
+            if (parsed.error) errMsg = parsed.error;
+            if (parsed.code) errCode = parsed.code;
+          } catch {
+            // ignore JSON parse failure
+          }
+
+          const isUnavailableOrAuthError =
+            xhr.status === 401 ||
+            xhr.status === 403 ||
+            xhr.status === 404 ||
+            xhr.status === 503 ||
+            errCode === 'BLOB_NOT_CONFIGURED' ||
+            errCode === 'BLOB_ACCESS_DENIED' ||
+            /access denied|valid token|no token|not configured|unauthorized|forbidden|suspended/i.test(
+              errMsg
+            );
+
+          if (isUnavailableOrAuthError) {
             writeSessionVercelBlobCache(false, Date.now());
             resolve({ ok: false, fallback: true });
             return;
           }
 
-          let errMsg = `Upload failed (${xhr.status}).`;
-          try {
-            const parsed = JSON.parse(xhr.responseText) as { error?: string };
-            if (parsed.error) errMsg = parsed.error;
-          } catch {
-            // ignore JSON parse failure
+          if (
+            xhr.status >= 500 ||
+            xhr.status === 429 ||
+            (xhr.status === 413 && contentType.startsWith('image/'))
+          ) {
+            resolve({ ok: false, fallback: true });
+            return;
           }
+
           resolve({ ok: false, fallback: false, error: new Error(errMsg) });
         };
 
@@ -1886,7 +1775,7 @@ export function startResumableUpload(options: {
     };
 
     const [, vercelBlobAvailable, bucketAvailable] = await Promise.all([
-      auth.currentUser.getIdToken(),
+      auth.currentUser.getIdToken().catch(() => ''),
       checkVercelBlobAvailable(),
       checkStorageBucketAvailable(),
     ]);
@@ -2039,10 +1928,18 @@ export function startResumableUpload(options: {
             }
             const code = (error as { code?: string })?.code || '';
             if (
+              contentType.startsWith('image/') &&
               lastTransferred === 0 &&
-              (code === 'storage/bucket-not-found' || code === 'storage/unknown' || code === 'storage/retry-limit-exceeded')
+              (code === 'storage/bucket-not-found' ||
+                code === 'storage/project-not-found' ||
+                code === 'storage/unauthorized' ||
+                code === 'storage/unauthenticated' ||
+                code === 'storage/unknown' ||
+                code === 'storage/retry-limit-exceeded')
             ) {
-              writeSessionBucketCache(false, Date.now());
+              if (code !== 'storage/unauthenticated') {
+                writeSessionBucketCache(false, Date.now());
+              }
               directInlineFallback().then(resolve, reject);
               return;
             }
@@ -2098,10 +1995,14 @@ export async function uploadMediaFile(
   let fileToUpload = file;
   let precomputedDataUrl: string | undefined;
   const mimeType = inferMimeType(file);
+  if (ALLOWED_VIDEO_TYPES.includes(mimeType) || (file.type || '').toLowerCase().startsWith('video/')) {
+    throw new Error(VIDEO_UPLOADS_DISABLED_MESSAGE);
+  }
   if (ALLOWED_IMAGE_TYPES.includes(mimeType)) {
     const prepared = await prepareImageForUpload(file, {
       folder,
       quality: 0.78,
+      precomputeDirectDataUrl: true,
     });
     URL.revokeObjectURL(prepared.previewUrl);
     fileToUpload = prepared.uploadFile;

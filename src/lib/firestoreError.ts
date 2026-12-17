@@ -64,10 +64,18 @@ export function formatUserFriendlyError(
     try {
       const parsed = JSON.parse(raw) as Partial<FirestoreErrorInfo>;
       const inner = parsed.error || '';
-      if (inner.toLowerCase().includes('permission') || inner.toLowerCase().includes('insufficient')) {
+      const innerLower = inner.toLowerCase();
+      if (innerLower.includes('permission') || innerLower.includes('insufficient')) {
         return 'Permission denied by Firestore rules. Ensure your account is verified and the latest firestore.rules are published to your Firebase project.';
       }
-      if (inner.toLowerCase().includes('offline') || inner.toLowerCase().includes('network')) {
+      if (innerLower.includes('failed-precondition') || innerLower.includes('requires an index')) {
+        return 'A required database index is missing or still building. Please try again shortly.';
+      }
+      if (
+        innerLower.includes('unavailable') ||
+        innerLower.includes('offline') ||
+        innerLower.includes('network')
+      ) {
         return 'Unable to reach the database. Please check your internet connection.';
       }
       if (inner) return inner;
@@ -76,8 +84,22 @@ export function formatUserFriendlyError(
     }
   }
 
-  if (raw.toLowerCase().includes('missing or insufficient permissions')) {
+  const rawLower = raw.toLowerCase();
+  if (
+    rawLower.includes('missing or insufficient permissions') ||
+    rawLower.includes('permission-denied')
+  ) {
     return 'You do not have permission to access this resource. Please refresh or sign in again.';
+  }
+  if (rawLower.includes('failed-precondition') || rawLower.includes('requires an index')) {
+    return 'A required database index is missing or still building. Please try again shortly.';
+  }
+  if (
+    rawLower.includes('unavailable') ||
+    rawLower.includes('client is offline') ||
+    rawLower.includes('failed to get document because the client is offline')
+  ) {
+    return 'Unable to reach the database. Please check your internet connection.';
   }
 
   return raw || fallback;
