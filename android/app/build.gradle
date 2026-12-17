@@ -16,7 +16,26 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        debug {
+            def ciKeystorePath = project.providers.environmentVariable('ANDROID_DEBUG_KEYSTORE_PATH').orNull
+            if (ciKeystorePath) {
+                def ciKeystoreFile = file(ciKeystorePath)
+                if (!ciKeystoreFile.isFile()) {
+                    throw new GradleException("ANDROID_DEBUG_KEYSTORE_PATH does not exist: ${ciKeystorePath}")
+                }
+                storeFile ciKeystoreFile
+                storePassword project.providers.environmentVariable('ANDROID_DEBUG_STORE_PASSWORD').getOrElse('android')
+                keyAlias project.providers.environmentVariable('ANDROID_DEBUG_KEY_ALIAS').getOrElse('androiddebugkey')
+                keyPassword project.providers.environmentVariable('ANDROID_DEBUG_KEY_PASSWORD').getOrElse('android')
+                println "Using explicit debug signing keystore: ${ciKeystoreFile.absolutePath}"
+            }
+        }
+    }
     buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'

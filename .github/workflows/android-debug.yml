@@ -47,22 +47,75 @@ jobs:
             exit 1
           fi
 
-          mkdir -p "$HOME/.android"
+          KEYSTORE_DIR="${{ runner.temp }}/android-signing"
+          KEYSTORE_PATH="$KEYSTORE_DIR/debug.keystore"
+          mkdir -p "$KEYSTORE_DIR" "$HOME/.android"
 
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
-
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n \t' | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          cp "$KEYSTORE_PATH" "$HOME/.android/debug.keystore"
           chmod 600 "$HOME/.android/debug.keystore"
 
-          test -s "$HOME/.android/debug.keystore" || {
+          test -s "$KEYSTORE_PATH" || {
             echo "ERROR: Debug keystore file is empty"
             exit 1
           }
 
-          keytool -list -v \
-            -keystore "$HOME/.android/debug.keystore" \
+          echo "Runner env: HOME=$HOME ANDROID_HOME=${ANDROID_HOME:-<unset>} ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-<unset>} ANDROID_USER_HOME=${ANDROID_USER_HOME:-<unset>} ANDROID_PREFS_ROOT=${ANDROID_PREFS_ROOT:-<unset>} ANDROID_SDK_HOME=${ANDROID_SDK_HOME:-<unset>}"
+
+          KEYTOOL_OUT="$(keytool -J-Duser.language=en -list -v \
+            -keystore "$KEYSTORE_PATH" \
             -alias androiddebugkey \
             -storepass android \
-            -keypass android
+            -keypass android)"
+          printf '%s\n' "$KEYTOOL_OUT"
+
+          case "$KEYTOOL_OUT" in
+            *PrivateKeyEntry*) ;;
+            *)
+              echo "ERROR: Restored keystore alias 'androiddebugkey' is not a PrivateKeyEntry and cannot sign APKs."
+              exit 1
+              ;;
+          esac
+
+          KEYSTORE_SHA1="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/.*SHA1:[[:space:]]*\([0-9A-Fa-f:]*\).*/\1/p' | head -n 1 | tr '[:lower:]' '[:upper:]' | tr -d ':')"
+          KEYSTORE_SHA256="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/.*SHA256:[[:space:]]*\([0-9A-Fa-f:]*\).*/\1/p' | head -n 1 | tr '[:lower:]' '[:upper:]' | tr -d ':')"
+
+          if [ -z "$KEYSTORE_SHA1" ]; then
+            echo "ERROR: Could not extract SHA-1 from restored debug keystore."
+            exit 1
+          fi
+
+          {
+            echo "ANDROID_DEBUG_KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "KEYSTORE_SHA1=$KEYSTORE_SHA1"
+            echo "KEYSTORE_SHA256=$KEYSTORE_SHA256"
+          } >> "$GITHUB_ENV"
+
+          node -e '
+            const fs = require("fs");
+            const ksSha1 = (process.argv[1] || "").toLowerCase();
+            const ksSha256 = (process.argv[2] || "").toLowerCase();
+            const fmt = (hex) => (hex ? hex.toUpperCase().match(/.{1,2}/g).join(":") : "UNKNOWN");
+            console.log("Restored secret keystore SHA-1:  ", fmt(ksSha1));
+            console.log("Restored secret keystore SHA-256:", fmt(ksSha256));
+            const gs = JSON.parse(fs.readFileSync("android/app/google-services.json", "utf8"));
+            const client = (gs.client || []).find(
+              (c) => c?.client_info?.android_client_info?.package_name === "com.hostelfriend.app"
+            );
+            const hashes = (client?.oauth_client || [])
+              .filter((o) => o.client_type === 1 && o.android_info?.certificate_hash)
+              .map((o) => o.android_info.certificate_hash.toLowerCase().replace(/:/g, ""));
+            if (!hashes.includes(ksSha1)) {
+              console.error("ERROR: Your saved ANDROID_DEBUG_KEYSTORE_BASE64 secret does NOT match android/app/google-services.json!");
+              console.error("  Secret keystore SHA-1:     ", fmt(ksSha1));
+              console.error("  Secret keystore SHA-256:   ", fmt(ksSha256));
+              console.error("  google-services.json SHA-1:", hashes.map(fmt).join(", "));
+              console.error("Add this permanent secret keystore SHA-1 and SHA-256 to Firebase Console (hostelify-ddc5a -> com.hostelfriend.app), re-download android/app/google-services.json, and re-run.");
+              process.exit(1);
+            }
+            console.log("Verified restored secret keystore SHA-1 matches android/app/google-services.json.");
+          ' "$KEYSTORE_SHA1" "$KEYSTORE_SHA256"
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -115,6 +168,10 @@ jobs:
       - name: Build Android APK
         working-directory: android
         run: |
+          test -s "$ANDROID_DEBUG_KEYSTORE_PATH" || {
+            echo "ERROR: ANDROID_DEBUG_KEYSTORE_PATH is missing: ${ANDROID_DEBUG_KEYSTORE_PATH:-<unset>}"
+            exit 1
+          }
           chmod +x gradlew
           ./gradlew --no-daemon assembleDebug
 
@@ -180,9 +237,10 @@ jobs:
           APK_SHA256="$(printf '%s\n' "$CERT_INFO" | sed -n 's/.*SHA-256 digest: \([0-9a-fA-F]*\).*/\1/p' | head -n 1 | tr '[:upper:]' '[:lower:]')"
           node -e '
             const fs = require("fs");
-            const apkSha1 = process.argv[1];
-            const apkSha256 = process.argv[2];
-            const stringsPath = process.argv[3];
+            const apkSha1 = (process.argv[1] || "").toLowerCase();
+            const apkSha256 = (process.argv[2] || "").toLowerCase();
+            const ksSha1 = (process.argv[3] || "").toLowerCase().replace(/:/g, "");
+            const stringsPath = process.argv[4];
             const fmt = (hex) => (hex ? hex.toUpperCase().match(/.{1,2}/g).join(":") : "UNKNOWN");
             const gs = JSON.parse(fs.readFileSync("android/app/google-services.json", "utf8"));
             const client = (gs.client || []).find(
@@ -195,10 +253,18 @@ jobs:
               process.exit(1);
             }
             console.log("Verified Web OAuth Client ID in APK:", webClient.client_id);
+            if (!apkSha1 || !ksSha1 || apkSha1 !== ksSha1) {
+              console.error("ERROR: APK was NOT signed with the restored secret keystore!");
+              console.error("  Restored keystore SHA-1:", fmt(ksSha1));
+              console.error("  Actual APK SHA-1:       ", fmt(apkSha1));
+              console.error("Do NOT add the APK SHA-1 above to Firebase — check signingConfigs.debug in android/app/build.gradle.");
+              process.exit(1);
+            }
+            console.log("Verified APK was signed with the restored secret keystore:", fmt(apkSha1));
             const hashes = (client?.oauth_client || [])
               .filter((o) => o.client_type === 1 && o.android_info?.certificate_hash)
               .map((o) => o.android_info.certificate_hash.toLowerCase().replace(/:/g, ""));
-            if (!apkSha1 || !hashes.includes(apkSha1)) {
+            if (!hashes.includes(apkSha1)) {
               console.error("ERROR: APK signing SHA-1 does NOT match android/app/google-services.json!");
               console.error("  APK SHA-1:    ", fmt(apkSha1));
               console.error("  APK SHA-256:  ", fmt(apkSha256));
@@ -208,7 +274,7 @@ jobs:
             }
             console.log("Verified APK signing SHA-1 matches google-services.json:", fmt(apkSha1));
             if (apkSha256) console.log("APK signing SHA-256:", fmt(apkSha256));
-          ' "$APK_SHA1" "$APK_SHA256" "$VERIFY_DIR/strings.txt"
+          ' "$APK_SHA1" "$APK_SHA256" "$KEYSTORE_SHA1" "$VERIFY_DIR/strings.txt"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
