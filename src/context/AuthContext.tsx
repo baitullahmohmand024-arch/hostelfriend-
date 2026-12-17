@@ -18,7 +18,12 @@ import {
 } from 'firebase/auth';
 import { DocumentSnapshot } from 'firebase/firestore';
 import { auth, googleProvider, testFirestoreConnection } from '../lib/firebase';
-import { extractAuthErrorDetails, shouldFallbackToLegacyGoogleSignIn } from '../lib/googleAuthError';
+import {
+  extractAuthErrorDetails,
+  GoogleAuthDiagnosticError,
+  NativeGoogleAuthAttemptDiagnostic,
+  shouldFallbackToLegacyGoogleSignIn,
+} from '../lib/googleAuthError';
 import { isNativePlatform } from '../lib/nativePlatform';
 import {
   checkIsAdmin,
@@ -482,37 +487,73 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         useCredentialManager,
       });
 
+    const diagnostics: NativeGoogleAuthAttemptDiagnostic[] = [];
     let nativeResult;
+    let activeStage: 'credential-manager' | 'legacy-google-signin' = 'credential-manager';
+
     const credentialManagerStartedAt = Date.now();
     try {
       nativeResult = await attemptSignIn(true);
     } catch (err) {
       const elapsedMs = Date.now() - credentialManagerStartedAt;
+      const cmDetails = extractAuthErrorDetails(err);
+      diagnostics.push({
+        stage: 'credential-manager',
+        elapsedMs,
+        code: cmDetails.code,
+        message: cmDetails.message,
+      });
       console.warn(
-        '[HostelFriend][GoogleAuth] Credential Manager sign-in failed:',
-        { elapsedMs, ...extractAuthErrorDetails(err) }
+        '[HostelFriend][GoogleAuth] Credential Manager failed:',
+        JSON.stringify({ stage: 'credential-manager', elapsedMs, ...cmDetails })
       );
 
       if (shouldFallbackToLegacyGoogleSignIn(err, elapsedMs)) {
+        // Wait briefly for the dismissed Credential Manager sheet to return focus to MainActivity.
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        activeStage = 'legacy-google-signin';
+        const legacyStartedAt = Date.now();
         try {
           nativeResult = await attemptSignIn(false);
         } catch (legacyErr) {
+          const legacyElapsedMs = Date.now() - legacyStartedAt;
+          const legacyDetails = extractAuthErrorDetails(legacyErr);
+          diagnostics.push({
+            stage: 'legacy-google-signin',
+            elapsedMs: legacyElapsedMs,
+            code: legacyDetails.code,
+            message: legacyDetails.message,
+          });
           console.error(
             '[HostelFriend][GoogleAuth] Legacy GoogleSignInClient fallback failed:',
-            extractAuthErrorDetails(legacyErr)
+            JSON.stringify({ diagnostics })
           );
-          throw legacyErr;
+          throw new GoogleAuthDiagnosticError(
+            legacyDetails.message || cmDetails.message || 'Native Google sign-in failed.',
+            legacyDetails.code || cmDetails.code || undefined,
+            diagnostics
+          );
         }
       } else {
-        throw err;
+        throw new GoogleAuthDiagnosticError(
+          cmDetails.message || 'Native Google sign-in failed.',
+          cmDetails.code || undefined,
+          diagnostics
+        );
       }
     }
 
     const idToken = nativeResult?.credential?.idToken;
     if (!idToken) {
-      throw new Error(
-        'Google sign-in did not return an ID token. Verify google-services.json and SHA fingerprints in Firebase Console.'
-      );
+      const missingTokenMsg =
+        'Google sign-in did not return an ID token. Verify default_web_client_id in google-services.json and SHA fingerprints in Firebase Console.';
+      diagnostics.push({
+        stage: activeStage,
+        code: 'missing-id-token',
+        message: missingTokenMsg,
+      });
+      console.error('[HostelFriend][GoogleAuth] Missing ID token:', JSON.stringify({ diagnostics }));
+      throw new GoogleAuthDiagnosticError(missingTokenMsg, 'missing-id-token', diagnostics);
     }
     return idToken;
   };
@@ -520,11 +561,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signInWithGoogle = async () => {
     if (isNativePlatform()) {
       const idToken = await acquireNativeGoogleIdToken();
-      const credential = GoogleAuthProvider.credential(idToken);
-      const result = await signInWithCredential(auth, credential);
-      await result.user.getIdToken(true);
-      await loadUserRecords(result.user);
-      return;
+      try {
+        const credential = GoogleAuthProvider.credential(idToken);
+        const result = await signInWithCredential(auth, credential);
+        await result.user.getIdToken(true);
+        await loadUserRecords(result.user);
+        return;
+      } catch (err) {
+        const details = extractAuthErrorDetails(err);
+        const diagnostics: NativeGoogleAuthAttemptDiagnostic[] = [
+          {
+            stage: 'firebase-credential',
+            code: details.code,
+            message: details.message,
+          },
+        ];
+        console.error(
+          '[HostelFriend][GoogleAuth] Firebase signInWithCredential failed:',
+          JSON.stringify({ stage: 'firebase-credential', ...details })
+        );
+        throw new GoogleAuthDiagnosticError(
+          details.message || 'Firebase Google credential sign-in failed.',
+          details.code || undefined,
+          diagnostics
+        );
+      }
     }
     const result = await signInWithPopup(auth, googleProvider);
     await result.user.getIdToken(true);
@@ -535,12 +596,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!auth.currentUser) throw new Error('Please sign in first.');
     if (isNativePlatform()) {
       const idToken = await acquireNativeGoogleIdToken();
-      const credential = GoogleAuthProvider.credential(idToken);
-      const result = await linkWithCredential(auth.currentUser, credential);
-      await result.user.getIdToken(true);
-      setFirebaseUser({ ...result.user } as User);
-      await loadUserRecords(result.user);
-      return;
+      try {
+        const credential = GoogleAuthProvider.credential(idToken);
+        const result = await linkWithCredential(auth.currentUser, credential);
+        await result.user.getIdToken(true);
+        setFirebaseUser({ ...result.user } as User);
+        await loadUserRecords(result.user);
+        return;
+      } catch (err) {
+        const details = extractAuthErrorDetails(err);
+        const diagnostics: NativeGoogleAuthAttemptDiagnostic[] = [
+          {
+            stage: 'firebase-credential',
+            code: details.code,
+            message: details.message,
+          },
+        ];
+        console.error(
+          '[HostelFriend][GoogleAuth] Firebase linkWithCredential failed:',
+          JSON.stringify({ stage: 'firebase-credential', ...details })
+        );
+        throw new GoogleAuthDiagnosticError(
+          details.message || 'Firebase Google account linking failed.',
+          details.code || undefined,
+          diagnostics
+        );
+      }
     }
     const result = await linkWithPopup(auth.currentUser, googleProvider);
     await result.user.getIdToken(true);

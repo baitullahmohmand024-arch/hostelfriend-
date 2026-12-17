@@ -8,6 +8,7 @@ import { consumeTopBackHandler } from './lib/backNavigation';
 import {
   extractAuthErrorDetails,
   formatGoogleAuthError,
+  getGoogleAuthDiagnostics,
   isGenuineGoogleCancelError,
 } from './lib/googleAuthError';
 import { hideNativeSplashScreen, syncNativeStatusBar } from './lib/nativeBridge';
@@ -537,8 +538,14 @@ function HostelverseRouter() {
           title: 'Allow pop-ups to connect Google',
           description: 'Tap Continue with Google below to finish connecting your account.',
         });
-      } else if (!isGenuineGoogleCancelError(err)) {
-        console.error('[HostelFriend][GoogleAuth] Landing Google connect error:', extractAuthErrorDetails(err));
+      } else if (!isGenuineGoogleCancelError(err) || getGoogleAuthDiagnostics(err).length > 1) {
+        console.error(
+          '[HostelFriend][GoogleAuth] Landing Google connect error:',
+          JSON.stringify({
+            ...extractAuthErrorDetails(err),
+            diagnostics: getGoogleAuthDiagnostics(err),
+          })
+        );
         showToast({
           type: 'error',
           title: 'Could not connect Google account',

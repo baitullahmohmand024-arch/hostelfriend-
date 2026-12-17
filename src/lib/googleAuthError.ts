@@ -6,6 +6,31 @@ export interface AuthErrorDetails {
   lower: string;
 }
 
+export interface NativeGoogleAuthAttemptDiagnostic {
+  stage: 'credential-manager' | 'legacy-google-signin' | 'firebase-credential';
+  elapsedMs?: number;
+  code: string;
+  message: string;
+}
+
+export class GoogleAuthDiagnosticError extends Error {
+  code?: string;
+  diagnostics: NativeGoogleAuthAttemptDiagnostic[];
+
+  constructor(
+    message: string,
+    code: string | undefined,
+    diagnostics: NativeGoogleAuthAttemptDiagnostic[]
+  ) {
+    super(message);
+    this.name = 'GoogleAuthDiagnosticError';
+    if (code) {
+      this.code = code;
+    }
+    this.diagnostics = diagnostics;
+  }
+}
+
 export function extractAuthErrorDetails(err: unknown): AuthErrorDetails {
   const errObj = err as { code?: unknown; message?: unknown; errorMessage?: unknown } | null | undefined;
   const code = String(errObj?.code || '').trim();
@@ -27,6 +52,30 @@ export function extractAuthErrorDetails(err: unknown): AuthErrorDetails {
   };
 }
 
+export function getGoogleAuthDiagnostics(err: unknown): NativeGoogleAuthAttemptDiagnostic[] {
+  if (err instanceof GoogleAuthDiagnosticError) {
+    return err.diagnostics;
+  }
+  const maybe = (err as { diagnostics?: unknown })?.diagnostics;
+  return Array.isArray(maybe) ? (maybe as NativeGoogleAuthAttemptDiagnostic[]) : [];
+}
+
+export function formatDiagnosticSummary(diagnostics: NativeGoogleAuthAttemptDiagnostic[]): string {
+  if (!diagnostics.length) return '';
+  return diagnostics
+    .map((d) => {
+      const label =
+        d.stage === 'credential-manager'
+          ? 'CredentialManager'
+          : d.stage === 'legacy-google-signin'
+            ? 'GoogleSignIn'
+            : 'FirebaseAuth';
+      const detail = [d.code, d.message].filter(Boolean).join(': ') || 'unknown error';
+      return `${label}: ${detail}`;
+    })
+    .join(' | ');
+}
+
 /**
  * Detects Google Play Services / Credential Manager configuration, cooldown,
  * or missing-credential errors that are NOT genuine user cancellations—even
@@ -43,6 +92,7 @@ export function isPlayServicesConfigOrCooldownError(err: unknown): boolean {
     lower.includes('developer') ||
     /(?:^|\D)10(?::|\b)/.test(lower) ||
     lower.includes('12500') ||
+    lower.includes('12502') ||
     lower.includes('284') ||
     lower.includes('cannot find a matching credential') ||
     lower.includes('no credentials available') ||
@@ -87,24 +137,13 @@ export function isGenuineGoogleCancelError(err: unknown): boolean {
 }
 
 /**
- * Determines whether a failed Android Credential Manager attempt should fall
- * back to the classic GoogleSignInClient activity flow.
- * - Always falls back on Play Services/Credential Manager errors (including code
- *   16 cooldown/no-matching-credential and config/provider errors).
- * - Also falls back if Credential Manager aborted immediately (< 450ms) before
- *   the user could realistically interact with the account sheet.
+ * Always falls back from Android Credential Manager to the classic
+ * GoogleSignInClient flow on failure because Play Services Credential Manager
+ * frequently surfaces post-account-selection errors (SHA mismatch, OAuth
+ * consent failure, or OEM provider aborts) as GetCredentialCancellationException.
  */
-export function shouldFallbackToLegacyGoogleSignIn(err: unknown, elapsedMs?: number): boolean {
-  if (isPlayServicesConfigOrCooldownError(err)) {
-    return true;
-  }
-  if (!isGenuineGoogleCancelError(err)) {
-    return true;
-  }
-  if (typeof elapsedMs === 'number' && elapsedMs < 450) {
-    return true;
-  }
-  return false;
+export function shouldFallbackToLegacyGoogleSignIn(_err: unknown, _elapsedMs?: number): boolean {
+  return true;
 }
 
 export function formatGoogleAuthError(
@@ -112,6 +151,10 @@ export function formatGoogleAuthError(
   fallback = 'Google sign-in failed. Please try again.'
 ): string {
   const { code, lower, message } = extractAuthErrorDetails(err);
+  const diagnostics = getGoogleAuthDiagnostics(err);
+  const diagSummary = formatDiagnosticSummary(diagnostics);
+  const codeOrMessage = [code, message].filter(Boolean).join(': ');
+  const suffix = diagSummary ? ` (${diagSummary})` : codeOrMessage ? ` (${codeOrMessage})` : '';
 
   if (code === 'auth/popup-blocked') {
     return 'Pop-up was blocked by your browser. Please allow pop-ups and try again.';
@@ -122,31 +165,38 @@ export function formatGoogleAuthError(
   if (code === 'auth/account-exists-with-different-credential') {
     return 'An account already exists with this email. Sign in with your existing method first, then connect Google in Settings.';
   }
+  if (code === 'auth/unauthorized-domain') {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    return `Google Sign-In is not authorized for ${host}. Add it under Firebase Console -> Authentication -> Settings -> Authorized domains.${suffix}`;
+  }
   if (code === 'auth/operation-not-allowed') {
-    return 'Google Sign-In is not enabled in Firebase Console -> Authentication -> Sign-in method.';
+    return `Google Sign-In is not enabled in Firebase Console -> Authentication -> Sign-in method.${suffix}`;
   }
   if (code === 'auth/invalid-credential') {
-    return 'Google ID token could not be verified by Firebase. Verify default_web_client_id in google-services.json matches your Firebase project.';
+    return `Google ID token could not be verified by Firebase. Verify default_web_client_id in google-services.json matches your Firebase project.${suffix}`;
   }
 
   if (isGenuineGoogleCancelError(err)) {
-    return 'Google sign-in was cancelled before completion.';
+    if (diagnostics.length > 1) {
+      return `Google sign-in did not complete after account selection. Verify APK SHA-1/SHA-256 and OAuth consent settings in Firebase Console${suffix}`;
+    }
+    return `Google sign-in was cancelled before completion${diagSummary ? suffix : '.'}`;
   }
 
   if (lower.includes('will_be_overridden') || lower.includes('default_web_client_id')) {
-    return 'Android Google Sign-In is missing its Web Client ID (default_web_client_id). Re-download google-services.json after enabling Google Sign-In in Firebase Console.';
+    return `Android Google Sign-In is missing its Web Client ID (default_web_client_id). Re-download google-services.json after enabling Google Sign-In in Firebase Console.${suffix}`;
   }
 
   if (lower.includes('developer') || /(?:^|\D)10(?::|\b)/.test(lower)) {
-    return 'Google Sign-In configuration mismatch (Error 10). Add the APK signing SHA-1 and SHA-256 fingerprints for com.hostelfriend.app in Firebase Console and update google-services.json.';
+    return `Google Sign-In configuration mismatch (Error 10). Add the APK signing SHA-1 and SHA-256 fingerprints for com.hostelfriend.app in Firebase Console and update google-services.json.${suffix}`;
   }
 
   if (lower.includes('12500')) {
-    return 'Google Sign-In failed (Error 12500). Verify the OAuth consent screen support email and Web Client ID in Firebase Console.';
+    return `Google Sign-In failed (Error 12500). Verify the OAuth consent screen support email and Web Client ID in Firebase Console.${suffix}`;
   }
 
   if (lower.includes('12502')) {
-    return 'A Google sign-in attempt is already in progress. Please wait a moment and try again.';
+    return `A Google sign-in attempt is already in progress. Please wait a moment and try again.${suffix}`;
   }
 
   if (
@@ -155,16 +205,17 @@ export function formatGoogleAuthError(
     lower.includes('cannot find a matching credential') ||
     lower.includes('no credential')
   ) {
-    return 'No Google credential could be retrieved on this device. Ensure a Google account is signed in on your phone and verify Firebase SHA-1 fingerprints.';
+    return `No Google credential could be retrieved on this device. Ensure a Google account is signed in on your phone and verify Firebase SHA-1 fingerprints.${suffix}`;
   }
 
   if (code === 'auth/network-request-failed' || lower.includes('network') || /(?:^|\D)7(?::|\b)/.test(lower)) {
-    return 'Network error during Google Sign-In. Check your internet connection and try again.';
+    return `Network error during Google Sign-In. Check your internet connection and try again.${suffix}`;
   }
 
   if (message) {
-    return formatUserFriendlyError(err, fallback);
+    const friendly = formatUserFriendlyError(err, fallback);
+    return diagSummary && !friendly.includes(diagSummary) ? `${friendly}${suffix}` : friendly;
   }
 
-  return fallback;
+  return `${fallback}${suffix}`;
 }

@@ -162,6 +162,54 @@ jobs:
             exit 1
           }
 
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump strings "$APK" > "$VERIFY_DIR/strings.txt"
+
+          grep -q "apps.googleusercontent.com" "$VERIFY_DIR/strings.txt" || {
+            echo "ERROR: APK missing real Web OAuth Client ID (apps.googleusercontent.com) in string pool"
+            exit 1
+          }
+
+          if grep -q "WILL_BE_OVERRIDDEN" "$VERIFY_DIR/strings.txt"; then
+            echo "ERROR: default_web_client_id still contains WILL_BE_OVERRIDDEN"
+            exit 1
+          fi
+
+          CERT_INFO="$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK")"
+          echo "$CERT_INFO"
+          APK_SHA1="$(printf '%s\n' "$CERT_INFO" | sed -n 's/.*SHA-1 digest: \([0-9a-fA-F]*\).*/\1/p' | head -n 1 | tr '[:upper:]' '[:lower:]')"
+          APK_SHA256="$(printf '%s\n' "$CERT_INFO" | sed -n 's/.*SHA-256 digest: \([0-9a-fA-F]*\).*/\1/p' | head -n 1 | tr '[:upper:]' '[:lower:]')"
+          node -e '
+            const fs = require("fs");
+            const apkSha1 = process.argv[1];
+            const apkSha256 = process.argv[2];
+            const stringsPath = process.argv[3];
+            const fmt = (hex) => (hex ? hex.toUpperCase().match(/.{1,2}/g).join(":") : "UNKNOWN");
+            const gs = JSON.parse(fs.readFileSync("android/app/google-services.json", "utf8"));
+            const client = (gs.client || []).find(
+              (c) => c?.client_info?.android_client_info?.package_name === "com.hostelfriend.app"
+            );
+            const webClient = (client?.oauth_client || []).find((o) => o.client_type === 3 && o.client_id);
+            const stringsText = fs.readFileSync(stringsPath, "utf8");
+            if (!webClient?.client_id || !stringsText.includes(webClient.client_id)) {
+              console.error("ERROR: APK string pool does not contain expected Web OAuth Client ID:", webClient?.client_id);
+              process.exit(1);
+            }
+            console.log("Verified Web OAuth Client ID in APK:", webClient.client_id);
+            const hashes = (client?.oauth_client || [])
+              .filter((o) => o.client_type === 1 && o.android_info?.certificate_hash)
+              .map((o) => o.android_info.certificate_hash.toLowerCase().replace(/:/g, ""));
+            if (!apkSha1 || !hashes.includes(apkSha1)) {
+              console.error("ERROR: APK signing SHA-1 does NOT match android/app/google-services.json!");
+              console.error("  APK SHA-1:    ", fmt(apkSha1));
+              console.error("  APK SHA-256:  ", fmt(apkSha256));
+              console.error("  Expected SHA-1:", hashes.map(fmt).join(", "));
+              console.error("Add the APK SHA-1 and SHA-256 above to Firebase Console (hostelify-ddc5a -> com.hostelfriend.app), re-download android/app/google-services.json, and re-run this workflow.");
+              process.exit(1);
+            }
+            console.log("Verified APK signing SHA-1 matches google-services.json:", fmt(apkSha1));
+            if (apkSha256) console.log("APK signing SHA-256:", fmt(apkSha256));
+          ' "$APK_SHA1" "$APK_SHA256" "$VERIFY_DIR/strings.txt"
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:

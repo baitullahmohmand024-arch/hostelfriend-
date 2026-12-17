@@ -34,6 +34,7 @@ import { formatUserFriendlyError } from '../lib/firestoreError';
 import {
   extractAuthErrorDetails,
   formatGoogleAuthError,
+  getGoogleAuthDiagnostics,
   isGenuineGoogleCancelError,
 } from '../lib/googleAuthError';
 import { isAndroidNative, isNativePlatform } from '../lib/nativePlatform';
@@ -132,8 +133,14 @@ export function SettingsPage({ onLoggedOut }: SettingsPageProps) {
       await linkGoogleAccount();
       showToast({ type: 'success', title: 'Google account connected' });
     } catch (err) {
-      if (!isGenuineGoogleCancelError(err)) {
-        console.error('[HostelFriend][GoogleAuth] Link Google error:', extractAuthErrorDetails(err));
+      if (!isGenuineGoogleCancelError(err) || getGoogleAuthDiagnostics(err).length > 1) {
+        console.error(
+          '[HostelFriend][GoogleAuth] Link Google error:',
+          JSON.stringify({
+            ...extractAuthErrorDetails(err),
+            diagnostics: getGoogleAuthDiagnostics(err),
+          })
+        );
         showToast({
           type: 'error',
           title: 'Could not connect Google account',

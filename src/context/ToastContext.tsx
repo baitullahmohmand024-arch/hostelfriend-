@@ -22,9 +22,10 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     }
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
+    const durationMs = toast.type === 'error' ? 9000 : 4200;
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4200);
+    }, durationMs);
   }, []);
 
   return (
@@ -32,7 +33,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       {children}
       <div
         aria-live="polite"
-        className="fixed bottom-20 md:bottom-6 right-4 z-50 flex flex-col gap-2.5 max-w-sm w-full pointer-events-none"
+        className="fixed bottom-20 md:bottom-6 left-4 right-4 sm:left-auto z-50 flex flex-col gap-2.5 sm:max-w-sm sm:w-full pointer-events-none"
       >
         {toasts.map((toast) => (
           <div
@@ -51,7 +52,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
             <div className="flex-1 min-w-0">
               <p className="text-sm font-semibold text-ink-2 leading-snug">{toast.title}</p>
               {toast.description && (
-                <p className="text-xs text-ink-muted mt-0.5 leading-relaxed">{toast.description}</p>
+                <p className="text-xs text-ink-muted mt-0.5 leading-relaxed break-words">{toast.description}</p>
               )}
             </div>
             <button

@@ -14,7 +14,11 @@ import { checkUsernameAvailable } from '../services/userService';
 import { uploadMediaFile, validateMediaFile } from '../services/mediaService';
 import { sanitizeUsername } from '../utils/formatters';
 import { formatUserFriendlyError } from '../lib/firestoreError';
-import { extractAuthErrorDetails, formatGoogleAuthError } from '../lib/googleAuthError';
+import {
+  extractAuthErrorDetails,
+  formatGoogleAuthError,
+  getGoogleAuthDiagnostics,
+} from '../lib/googleAuthError';
 
 interface AuthPageProps {
   initialMode?: 'login' | 'signup' | 'forgot';
@@ -187,7 +191,13 @@ export function AuthPage({
       await signInWithGoogle();
       showToast({ type: 'success', title: 'Signed in with Google' });
     } catch (err) {
-      console.error('[HostelFriend][GoogleAuth] Sign-in error:', extractAuthErrorDetails(err));
+      console.error(
+        '[HostelFriend][GoogleAuth] Sign-in error:',
+        JSON.stringify({
+          ...extractAuthErrorDetails(err),
+          diagnostics: getGoogleAuthDiagnostics(err),
+        })
+      );
       setErrorMsg(formatGoogleAuthError(err, 'Google sign-in failed. Please try again.'));
     } finally {
       setLoading(false);
@@ -508,7 +518,7 @@ export function AuthPage({
           </p>
 
           {errorMsg && (
-            <div role="alert" className="mt-4 rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 text-xs text-rose-300">
+            <div role="alert" className="mt-4 rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 text-xs text-rose-300 leading-relaxed break-words select-text">
               {errorMsg}
             </div>
           )}
@@ -731,7 +741,7 @@ export function AuthPage({
           {errorMsg && (
             <div
               role="alert"
-              className="mt-4 rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 text-xs text-rose-300 leading-relaxed"
+              className="mt-4 rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 text-xs text-rose-300 leading-relaxed break-words select-text"
             >
               {errorMsg}
             </div>
