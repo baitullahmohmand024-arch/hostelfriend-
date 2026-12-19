@@ -1,52 +1,639 @@
-import React, { useEffect, useState } from 'react';
-import { RefreshCw, WifiOff } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { WifiOff } from 'lucide-react';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
+const LOGICAL_W = 400;
+const LOGICAL_H = 420;
+const CYCLE_MS = 2400;
+
+const ORANGE = '#FF8A3D';
+const ORANGE_DARK = '#E2501F';
+const WIFI_OFF = '#7D74B8';
+const WIFI_ON = '#3EF0C4';
+
+const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+const rad = (deg: number) => (deg * Math.PI) / 180;
+
+function oval(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  fillStyle: string | CanvasGradient
+) {
+  ctx.save();
+  ctx.fillStyle = fillStyle;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function roundRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+function radialGrad(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  fx: number,
+  fy: number,
+  rScale: number,
+  colors: string[],
+  stops?: number[]
+) {
+  const cx = x + w * fx;
+  const cy = y + h * fy;
+  const radius = Math.max(w, h) * 0.5 * rScale;
+  const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+  colors.forEach((col, idx) => {
+    const stop = stops ? stops[idx] : colors.length === 1 ? 0 : idx / (colors.length - 1);
+    g.addColorStop(stop, col);
+  });
+  return g;
+}
+
+function rotAbout(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  angleRad: number,
+  draw: () => void
+) {
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate(angleRad);
+  ctx.translate(-px, -py);
+  draw();
+  ctx.restore();
+}
+
+function drawShadow(ctx: CanvasRenderingContext2D, lift: number) {
+  const alpha = lerp(0.5, 0.28, lift);
+  oval(
+    ctx,
+    200,
+    392,
+    95 * lerp(1.05, 0.8, lift),
+    14,
+    `rgba(0, 0, 0, ${alpha.toFixed(3)})`
+  );
+}
+
+function drawWifi(ctx: CanvasRenderingContext2D, t: number, online: boolean) {
+  const cx = 200;
+  const cy = 164;
+  const radii = [139, 93, 47];
+  const col = online ? WIFI_ON : WIFI_OFF;
+  const startAngle = -Math.PI / 2 - rad(50);
+  const endAngle = -Math.PI / 2 + rad(50);
+
+  for (let i = 0; i < 3; i++) {
+    let opacity = 1;
+    if (!online) {
+      const p = (t * 1.5 + i * 0.15) % 1;
+      if (p > 0.4 && p < 0.7) opacity = 0.15;
+    }
+
+    if (online) {
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = 0.62;
+      ctx.lineWidth = 14;
+      ctx.lineCap = 'round';
+      ctx.shadowColor = col;
+      ctx.shadowBlur = 16;
+      ctx.beginPath();
+      ctx.arc(cx, cy, radii[i], startAngle, endAngle);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.strokeStyle = col;
+    ctx.globalAlpha = opacity;
+    ctx.lineWidth = 12;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(cx, cy, radii[i], startAngle, endAngle);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.save();
+  ctx.fillStyle = col;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 11, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  if (!online) {
+    ctx.save();
+    ctx.strokeStyle = '#FF5D73';
+    ctx.lineWidth = 12;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(110, 34);
+    ctx.lineTo(290, 174);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawStar(ctx: CanvasRenderingContext2D, ox: number, oy: number, k: number) {
+  ctx.beginPath();
+  ctx.moveTo(ox, oy - k);
+  ctx.quadraticCurveTo(ox, oy, ox + k, oy);
+  ctx.quadraticCurveTo(ox, oy, ox, oy + k);
+  ctx.quadraticCurveTo(ox, oy, ox - k, oy);
+  ctx.quadraticCurveTo(ox, oy, ox, oy - k);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawSparkles(ctx: CanvasRenderingContext2D, t: number) {
+  rotAbout(ctx, 200, 215, t * Math.PI * 2, () => {
+    ctx.save();
+    ctx.fillStyle = '#FFE27A';
+    drawStar(ctx, 70, 160, 14);
+    drawStar(ctx, 335, 140, 11);
+    drawStar(ctx, 320, 310, 9);
+    drawStar(ctx, 60, 320, 9);
+    ctx.restore();
+  });
+}
+
+function drawNote(ctx: CanvasRenderingContext2D, x: number, y: number, color: string, alpha: number) {
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  ctx.fillStyle = color;
+  ctx.translate(x, y);
+  ctx.rotate(-0.2);
+  oval(ctx, 0, 0, 9, 6.5, color);
+  ctx.fillRect(6, -30, 3.5, 30);
+  ctx.beginPath();
+  ctx.moveTo(9.5, -30);
+  ctx.quadraticCurveTo(24, -22, 15, -9);
+  ctx.quadraticCurveTo(19, -20, 9.5, -20);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawNotes(ctx: CanvasRenderingContext2D, t: number) {
+  const notes = [
+    { x: 56, y: 250, col: '#FF8AD8', phase: 0 },
+    { x: 338, y: 230, col: '#3EF0C4', phase: 0.33 },
+    { x: 306, y: 150, col: '#FFE27A', phase: 0.66 },
+  ];
+  for (const n of notes) {
+    const p = (t + n.phase) % 1;
+    const op = p < 0.2 ? p / 0.2 : (1 - p) / 0.8;
+    drawNote(ctx, n.x, n.y + (20 - 90 * p), n.col, op);
+  }
+}
+
+function drawLeg(ctx: CanvasRenderingContext2D, x: number, shoeCx: number) {
+  const legGrad = ctx.createLinearGradient(x, 318, x + 26, 364);
+  legGrad.addColorStop(0, '#FFC260');
+  legGrad.addColorStop(1, ORANGE_DARK);
+  ctx.save();
+  roundRectPath(ctx, x, 318, 26, 46, 13);
+  ctx.fillStyle = legGrad;
+  ctx.fill();
+  ctx.restore();
+
+  const sx = shoeCx - 26;
+  const sy = 372 - 14;
+  oval(
+    ctx,
+    shoeCx,
+    372,
+    26,
+    14,
+    radialGrad(ctx, sx, sy, 52, 28, 0.35, 0.3, 1.35, ['#8CF3FF', '#1B6BD6'])
+  );
+  oval(ctx, shoeCx - 6, 367, 9, 4, 'rgba(255, 255, 255, 0.55)');
+}
+
+function drawArm(
+  ctx: CanvasRenderingContext2D,
+  sx: number,
+  sy: number,
+  ex: number,
+  ey: number,
+  hx: number,
+  hy: number
+) {
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = ORANGE_DARK;
+  ctx.lineWidth = 22;
+  ctx.beginPath();
+  ctx.moveTo(sx, sy);
+  ctx.lineTo(ex, ey);
+  ctx.stroke();
+
+  ctx.strokeStyle = ORANGE;
+  ctx.lineWidth = 16;
+  ctx.beginPath();
+  ctx.moveTo(sx, sy);
+  ctx.lineTo(ex, ey);
+  ctx.stroke();
+  ctx.restore();
+
+  oval(
+    ctx,
+    hx,
+    hy,
+    19,
+    19,
+    radialGrad(ctx, hx - 19, hy - 19, 38, 38, 0.35, 0.3, 1.45, ['#FF8AD8', '#8A2BE2'])
+  );
+  ctx.save();
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.59)';
+  ctx.beginPath();
+  ctx.arc(hx - 6, hy - 7, 6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawBody(ctx: CanvasRenderingContext2D) {
+  const bx = 200 - 96;
+  const by = 235 - 104;
+  oval(
+    ctx,
+    200,
+    235,
+    96,
+    104,
+    radialGrad(
+      ctx,
+      bx,
+      by,
+      192,
+      208,
+      0.35,
+      0.28,
+      1.35,
+      ['#FFE9A8', '#FFA63D', ORANGE_DARK],
+      [0, 0.45, 1]
+    )
+  );
+  // Belly
+  oval(ctx, 200, 262, 62, 50, 'rgba(255, 244, 207, 0.35)');
+  // Glossy highlight
+  ctx.save();
+  ctx.translate(160, 170);
+  ctx.rotate(rad(-28));
+  oval(ctx, 0, 0, 34, 18, 'rgba(255, 255, 255, 0.5)');
+  ctx.restore();
+}
+
+function drawHeadphones(ctx: CanvasRenderingContext2D) {
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#3B1A8F';
+  ctx.lineWidth = 12;
+  ctx.beginPath();
+  ctx.arc(200, 200, 82, Math.PI, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#8A5CFF';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.arc(200, 200, 82, Math.PI, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+
+  for (const x of [100, 270]) {
+    ctx.save();
+    roundRectPath(ctx, x, 190, 30, 50, 14);
+    ctx.fillStyle = radialGrad(ctx, x, 190, 30, 50, 0.35, 0.3, 1.4, ['#FF8AD8', '#8A2BE2']);
+    ctx.fill();
+    roundRectPath(ctx, x + 4, 196, 8, 22, 4);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawFace(ctx: CanvasRenderingContext2D, t: number, online: boolean) {
+  const blink = t > 0.93 && t < 0.97 ? 0.1 : 1;
+  ctx.save();
+  ctx.translate(200, 222);
+  ctx.scale(1, blink);
+  ctx.translate(-200, -222);
+
+  for (const x of [170, 230]) {
+    oval(
+      ctx,
+      x,
+      222,
+      21,
+      26,
+      radialGrad(ctx, x - 21, 222 - 26, 42, 52, 0.35, 0.3, 1.4, ['#FFFFFF', '#D9DCFF'])
+    );
+  }
+  ctx.fillStyle = '#2A1260';
+  ctx.beginPath();
+  ctx.arc(174, 226, 12, 0, Math.PI * 2);
+  ctx.arc(226, 226, 12, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.beginPath();
+  ctx.arc(178, 220, 4.5, 0, Math.PI * 2);
+  ctx.arc(230, 220, 4.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // Cheeks
+  oval(ctx, 140, 258, 13, 8, 'rgba(255, 93, 143, 0.6)');
+  oval(ctx, 260, 258, 13, 8, 'rgba(255, 93, 143, 0.6)');
+
+  // Mouth
+  ctx.save();
+  ctx.fillStyle = '#5A1530';
+  ctx.strokeStyle = '#5A1530';
+  ctx.lineWidth = 4;
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  if (online) {
+    ctx.moveTo(168, 262);
+    ctx.quadraticCurveTo(200, 306, 232, 262);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#FF7A9C';
+    ctx.beginPath();
+    ctx.moveTo(184, 280);
+    ctx.quadraticCurveTo(200, 266, 216, 280);
+    ctx.quadraticCurveTo(200, 290, 184, 280);
+    ctx.closePath();
+    ctx.fill();
+  } else {
+    ctx.moveTo(178, 266);
+    ctx.quadraticCurveTo(200, 288, 222, 266);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawHero(
+  ctx: CanvasRenderingContext2D,
+  t: number,
+  swing: number,
+  lift: number,
+  online: boolean
+) {
+  ctx.save();
+  ctx.translate(0, 6 - 20 * lift);
+  rotAbout(ctx, 200, 360, swing * 0.07, () => {
+    ctx.translate(200, 360);
+    ctx.scale(1.02 - 0.04 * lift, 0.97 + 0.06 * lift);
+    ctx.translate(-200, -360);
+
+    // Legs
+    rotAbout(ctx, 172, 320, rad(lerp(-10, 14, lift)), () => {
+      ctx.save();
+      ctx.translate(0, -8 * lift);
+      drawLeg(ctx, 160, 170);
+      ctx.restore();
+    });
+    rotAbout(ctx, 228, 320, rad(lerp(-10, 14, 1 - lift)), () => {
+      ctx.save();
+      ctx.translate(0, -8 * (1 - lift));
+      drawLeg(ctx, 214, 232);
+      ctx.restore();
+    });
+
+    // Arms (behind the body)
+    rotAbout(ctx, 132, 240, rad(lerp(30, -120, lift)), () => {
+      drawArm(ctx, 132, 240, 70, 280, 64, 284);
+    });
+    rotAbout(ctx, 268, 240, rad(lerp(120, -30, lift)), () => {
+      drawArm(ctx, 268, 240, 330, 280, 336, 284);
+    });
+
+    drawBody(ctx);
+    drawHeadphones(ctx);
+    drawFace(ctx, t, online);
+  });
+  ctx.restore();
+}
+
+function paintDancer(ctx: CanvasRenderingContext2D, width: number, height: number, t: number, online: boolean) {
+  ctx.clearRect(0, 0, width, height);
+  const k = Math.min(width / LOGICAL_W, height / LOGICAL_H);
+  ctx.save();
+  ctx.translate((width - LOGICAL_W * k) / 2, (height - LOGICAL_H * k) / 2);
+  ctx.scale(k, k);
+
+  const swing = Math.sin(t * Math.PI * 2 * 4);
+  const lift = (swing + 1) / 2;
+
+  drawShadow(ctx, lift);
+  drawWifi(ctx, t, online);
+  if (online) drawSparkles(ctx, t);
+  drawNotes(ctx, t);
+  drawHero(ctx, t, swing, lift, online);
+
+  ctx.restore();
+}
+
+interface OfflineDancerCanvasProps {
+  online: boolean;
+}
+
+const OfflineDancerCanvas: React.FC<OfflineDancerCanvasProps> = ({ online }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const onlineRef = useRef(online);
+  onlineRef.current = online;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    let rafId = 0;
+    const startTime = performance.now();
+
+    const resize = () => {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.round(rect.width * dpr));
+      const h = Math.max(1, Math.round(rect.height * dpr));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { w: rect.width || LOGICAL_W, h: rect.height || LOGICAL_H };
+    };
+
+    let size = resize();
+    const onResize = () => {
+      size = resize();
+      if (prefersReduced) {
+        paintDancer(ctx, size.w, size.h, 0.125, onlineRef.current);
+      }
+    };
+    window.addEventListener('resize', onResize);
+
+    if (prefersReduced) {
+      paintDancer(ctx, size.w, size.h, 0.125, onlineRef.current);
+      return () => window.removeEventListener('resize', onResize);
+    }
+
+    const tick = (now: number) => {
+      const t = ((now - startTime) % CYCLE_MS) / CYCLE_MS;
+      paintDancer(ctx, size.w, size.h, t, onlineRef.current);
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [online]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      role="img"
+      aria-label={
+        online
+          ? 'A cartoon character celebrating because the connection is back'
+          : 'A cartoon character dancing while the Wi-Fi signal flickers'
+      }
+      className="w-full max-w-[300px] sm:max-w-[340px] aspect-[400/420] block mx-auto"
+    />
+  );
+};
+
 /**
- * Playful offline companion with a zero-dependency dancing cartoon character.
- * Works 100% offline with smooth GPU-composited SVG keyframes.
+ * Full-screen 3D-style dancing cartoon companion ported directly from offline_dancer.dart.
+ * Celebrates with green glowing Wi-Fi, sparkles, and a big smile when internet returns.
  */
 export const OfflineIndicator: React.FC = () => {
   const isOnline = useOnlineStatus();
   const [dismissed, setDismissed] = useState(false);
+  const [celebrating, setCelebrating] = useState(false);
   const [checking, setChecking] = useState(false);
-  const [wiggle, setWiggle] = useState(false);
+  const wasOfflineRef = useRef(!isOnline);
+  const celebrateTimerRef = useRef<number | null>(null);
 
-  // Automatically restore full offline screen if connectivity drops again later
-  useEffect(() => {
-    if (isOnline) {
-      setDismissed(false);
-      setChecking(false);
-      setWiggle(false);
+  const clearCelebrateTimer = useCallback(() => {
+    if (celebrateTimerRef.current !== null) {
+      window.clearTimeout(celebrateTimerRef.current);
+      celebrateTimerRef.current = null;
     }
-  }, [isOnline]);
+  }, []);
 
-  if (isOnline) return null;
+  useEffect(() => {
+    return () => clearCelebrateTimer();
+  }, [clearCelebrateTimer]);
 
-  const handleRetry = () => {
+  const startCelebration = useCallback(() => {
+    clearCelebrateTimer();
+    setDismissed(false);
+    setCelebrating(true);
+    celebrateTimerRef.current = window.setTimeout(() => {
+      setCelebrating(false);
+    }, 1800);
+  }, [clearCelebrateTimer]);
+
+  useEffect(() => {
+    if (!isOnline) {
+      clearCelebrateTimer();
+      setCelebrating(false);
+      wasOfflineRef.current = true;
+      return;
+    }
+
+    if (wasOfflineRef.current) {
+      wasOfflineRef.current = false;
+      if (!dismissed) {
+        startCelebration();
+      } else {
+        setDismissed(false);
+      }
+    }
+  }, [isOnline, dismissed, clearCelebrateTimer, startCelebration]);
+
+  const handleRetry = async () => {
     if (checking) return;
     setChecking(true);
-    window.setTimeout(() => {
-      if (navigator.onLine) {
-        window.location.reload();
-        return;
+
+    const checkReachable = async (): Promise<boolean> => {
+      if (!navigator.onLine) return false;
+      try {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 3500);
+        const res = await fetch(`/manifest.webmanifest?ping=${Date.now()}`, {
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        window.clearTimeout(timer);
+        return res.ok;
+      } catch {
+        return false;
       }
-      setChecking(false);
-      setWiggle(true);
-      window.setTimeout(() => setWiggle(false), 520);
-    }, 350);
+    };
+
+    const [reachable] = await Promise.all([
+      checkReachable(),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 700)),
+    ]);
+
+    setChecking(false);
+    if (reachable) {
+      wasOfflineRef.current = false;
+      startCelebration();
+    }
   };
 
-  // Collapsed calm chip when the user chooses to keep reading cached items
-  if (dismissed) {
+  if (isOnline && !celebrating) return null;
+
+  // Compact bottom chip if user chooses "Continue offline"
+  if (!celebrating && dismissed) {
     return (
       <button
         type="button"
         onClick={() => setDismissed(false)}
         role="status"
-        className="fixed bottom-20 md:bottom-5 left-1/2 -translate-x-1/2 z-[90] flex items-center gap-2 rounded-full bg-[#071332]/95 border border-[#F4BE4F]/45 px-4 py-2 text-xs font-semibold text-[#E8EDF5] shadow-[0_10px_28px_rgba(0,0,0,0.45)] active:scale-95 transition-transform"
+        className="fixed bottom-20 md:bottom-5 left-1/2 -translate-x-1/2 z-[90] flex items-center gap-2 rounded-full bg-[#1C114B]/95 border border-[#FFCF4A]/55 px-4 py-2 text-xs font-semibold text-white shadow-[0_10px_28px_rgba(0,0,0,0.5)] active:scale-95 transition-transform"
       >
-        <WifiOff className="w-3.5 h-3.5 text-[#F4BE4F] shrink-0" />
+        <WifiOff className="w-3.5 h-3.5 text-[#FFCF4A] shrink-0" />
         <span>You&apos;re offline · Tap to reconnect</span>
       </button>
     );
@@ -56,210 +643,41 @@ export const OfflineIndicator: React.FC = () => {
     <div
       role="status"
       aria-live="polite"
-      className="fixed inset-0 z-[110] flex flex-col items-center justify-center bg-[#071332]/95 backdrop-blur-md px-6 text-center select-none overflow-hidden"
+      className="fixed inset-0 z-[110] flex flex-col items-center justify-center px-6 text-center select-none overflow-hidden bg-[radial-gradient(circle_at_50%_25%,#2B1A6B_0%,#12093A_78%)]"
     >
-      {/* Subtle spotlight stage */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 hf-offline-stage"
-      />
+      <div className="w-full max-w-[420px] flex flex-col items-center">
+        <OfflineDancerCanvas online={celebrating} />
 
-      <div className={`relative z-10 flex flex-col items-center max-w-sm ${wiggle ? 'hf-shake' : ''}`}>
-        {/* Dancing Cartoon Hostel Buddy */}
-        <div className="relative w-56 h-56 sm:w-64 sm:h-64 mb-3 flex items-center justify-center">
-          {/* Floating Music Notes */}
-          <span
-            aria-hidden="true"
-            className="absolute top-6 left-4 text-2xl font-bold text-[#F4BE4F] hf-note-1"
-          >
-            ♪
-          </span>
-          <span
-            aria-hidden="true"
-            className="absolute top-2 right-6 text-xl font-bold text-[#2F8CFF] hf-note-2"
-          >
-            ♫
-          </span>
-          <span
-            aria-hidden="true"
-            className="absolute top-16 right-2 text-lg font-bold text-[#F8D277] hf-note-3"
-          >
-            ♪
-          </span>
-
-          <svg
-            viewBox="0 0 220 220"
-            className="w-full h-full overflow-visible"
-            aria-hidden="true"
-          >
-            {/* Ground Dance Shadow */}
-            <ellipse
-              cx="110"
-              cy="192"
-              rx="48"
-              ry="9"
-              fill="#020816"
-              opacity="0.65"
-              className="hf-shadow-bounce"
-            />
-
-            {/* Little Bouncing Play Ball on the Right */}
-            <g className="hf-ball-bounce">
-              <circle cx="176" cy="176" r="13" fill="#F4BE4F" stroke="#071332" strokeWidth="2.5" />
-              <path
-                d="M164 176 Q176 168 188 176 M176 163 Q182 176 176 189"
-                fill="none"
-                stroke="#071332"
-                strokeWidth="2"
-                strokeLinecap="round"
-              />
-            </g>
-
-            {/* Whole Dancing Character */}
-            <g className="hf-cartoon-dance">
-              {/* Left Leg + Gold Sneaker */}
-              <g className="hf-leg-left">
-                <rect x="86" y="148" width="16" height="28" rx="8" fill="#17346D" stroke="#E8EDF5" strokeOpacity="0.2" strokeWidth="1.5" />
-                <ellipse cx="90" cy="179" rx="14" ry="8" fill="#F4BE4F" />
-                <rect x="78" y="179" width="24" height="5" rx="2.5" fill="#E8EDF5" />
-              </g>
-
-              {/* Right Leg + Gold Sneaker */}
-              <g className="hf-leg-right">
-                <rect x="118" y="148" width="16" height="28" rx="8" fill="#17346D" stroke="#E8EDF5" strokeOpacity="0.2" strokeWidth="1.5" />
-                <ellipse cx="130" cy="179" rx="14" ry="8" fill="#F4BE4F" />
-                <rect x="118" y="179" width="24" height="5" rx="2.5" fill="#E8EDF5" />
-              </g>
-
-              {/* Left Waving Arm */}
-              <g className="hf-arm-left">
-                <path
-                  d="M78 116 Q50 100 42 78"
-                  fill="none"
-                  stroke="#2F8CFF"
-                  strokeWidth="16"
-                  strokeLinecap="round"
-                />
-                <circle cx="41" cy="74" r="9.5" fill="#FFD3A3" />
-              </g>
-
-              {/* Right Waving Arm */}
-              <g className="hf-arm-right">
-                <path
-                  d="M142 116 Q170 102 178 80"
-                  fill="none"
-                  stroke="#2F8CFF"
-                  strokeWidth="16"
-                  strokeLinecap="round"
-                />
-                <circle cx="179" cy="76" r="9.5" fill="#FFD3A3" />
-              </g>
-
-              {/* Cozy Blue Hoodie Body */}
-              <rect
-                x="72"
-                y="102"
-                width="76"
-                height="58"
-                rx="26"
-                fill="#2F8CFF"
-                stroke="#9BD0FF"
-                strokeOpacity="0.45"
-                strokeWidth="2"
-              />
-              {/* Gold "H" Badge on Hoodie */}
-              <rect x="97" y="120" width="26" height="22" rx="6" fill="#071332" opacity="0.9" />
-              <path
-                d="M104 125 V137 M116 125 V137 M104 131 H116"
-                stroke="#F4BE4F"
-                strokeWidth="3.2"
-                strokeLinecap="round"
-              />
-
-              {/* Happy Bobbing Head + Headphones */}
-              <g className="hf-head-bob">
-                {/* Headphone Band */}
-                <path
-                  d="M68 78 C68 38, 152 38, 152 78"
-                  fill="none"
-                  stroke="#F4BE4F"
-                  strokeWidth="8"
-                  strokeLinecap="round"
-                />
-
-                {/* Face */}
-                <circle cx="110" cy="76" r="36" fill="#FFD3A3" />
-
-                {/* Playful Dark Hair / Fringe */}
-                <path
-                  d="M75 68 C78 41, 142 41, 145 68 C135 58, 121 56, 110 61 C98 55, 84 58, 75 68 Z"
-                  fill="#0D1E42"
-                />
-
-                {/* Gold Cap Visor Hint */}
-                <path
-                  d="M76 58 Q110 38 144 58"
-                  fill="none"
-                  stroke="#1B3A7A"
-                  strokeWidth="12"
-                  strokeLinecap="round"
-                />
-
-                {/* Left & Right Headphone Ear Cups */}
-                <rect x="61" y="66" width="14" height="24" rx="7" fill="#F4BE4F" stroke="#071332" strokeWidth="2.5" />
-                <rect x="145" y="66" width="14" height="24" rx="7" fill="#F4BE4F" stroke="#071332" strokeWidth="2.5" />
-
-                {/* Happy Blinking Eyes */}
-                <g className="hf-eyes-blink">
-                  <circle cx="96" cy="76" r="4.5" fill="#071332" />
-                  <circle cx="124" cy="76" r="4.5" fill="#071332" />
-                  <circle cx="97.5" cy="74.5" r="1.5" fill="#FFFFFF" />
-                  <circle cx="125.5" cy="74.5" r="1.5" fill="#FFFFFF" />
-                </g>
-
-                {/* Rosy Cheeks */}
-                <ellipse cx="86" cy="86" rx="6" ry="3.5" fill="#FF8C8C" opacity="0.45" />
-                <ellipse cx="134" cy="86" rx="6" ry="3.5" fill="#FF8C8C" opacity="0.45" />
-
-                {/* Big Friendly Grin */}
-                <path
-                  d="M96 89 Q110 103 124 89"
-                  fill="none"
-                  stroke="#071332"
-                  strokeWidth="3.5"
-                  strokeLinecap="round"
-                />
-              </g>
-            </g>
-          </svg>
-        </div>
-
-        <h2 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-[#E8EDF5]">
-          You&apos;re <span className="text-[#F4BE4F]">offline</span>
+        <h2 className="mt-1 font-display text-[32px] font-extrabold leading-[1.1] tracking-tight text-white">
+          {celebrating ? 'You’re back online!' : 'You’re offline'}
         </h2>
-        <p className="mt-2 text-sm text-[#B7C9E6] leading-relaxed">
-          Connect to the internet to catch up with your hostel friends. Your buddy will keep dancing right here!
+
+        <p className="mt-2 text-base leading-[1.35] text-[#CFC6FF]">
+          {celebrating
+            ? 'Connection restored. Everything is syncing.'
+            : 'No connection right now. Turn on Wi-Fi or mobile data to keep going.'}
         </p>
 
-        <div className="mt-6 flex flex-col sm:flex-row items-center gap-3 w-full sm:w-auto">
-          <button
-            type="button"
-            onClick={handleRetry}
-            disabled={checking}
-            className="w-full sm:w-auto min-h-[46px] px-7 rounded-2xl bg-gradient-to-r from-[#F8D277] via-[#F4BE4F] to-[#E5A42A] text-[#071332] font-bold text-sm inline-flex items-center justify-center gap-2 shadow-[0_8px_24px_rgba(244,190,79,0.32)] active:scale-95 transition-transform disabled:opacity-70"
-          >
-            <RefreshCw className={`w-4 h-4 ${checking ? 'animate-spin' : ''}`} />
-            <span>{checking ? 'Checking...' : 'Try again'}</span>
-          </button>
+        {!celebrating && (
+          <div className="mt-5 flex flex-col items-center gap-1.5">
+            <button
+              type="button"
+              disabled={checking}
+              onClick={() => void handleRetry()}
+              className="min-h-[48px] px-9 py-3 rounded-full bg-[#FFCF4A] text-[#3A2200] text-[18px] font-extrabold shadow-[0_10px_28px_rgba(255,207,74,0.28)] active:scale-95 transition-transform disabled:opacity-75"
+            >
+              {checking ? 'Connecting…' : 'Try again'}
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setDismissed(true)}
-            className="w-full sm:w-auto min-h-[44px] px-5 rounded-2xl border border-[#E8EDF5]/20 text-xs font-semibold text-[#C8D7EE] hover:bg-white/10 active:scale-95 transition-colors"
-          >
-            Keep browsing
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={() => setDismissed(true)}
+              className="min-h-[40px] px-4 py-1.5 text-sm font-semibold text-[#CFC6FF] hover:text-white transition-colors"
+            >
+              Continue offline
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

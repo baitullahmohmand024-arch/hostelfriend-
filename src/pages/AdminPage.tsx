@@ -1,7 +1,10 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  Copy,
+  Download,
   ExternalLink,
+  FileCode2,
   ImageOff,
   Megaphone,
   Send,
@@ -12,6 +15,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
+import firestoreRulesText from '../../firestore.rules?raw';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ModerationReport, UserProfile } from '../types';
@@ -102,6 +106,101 @@ export function AdminPage({ onOpenPost, onOpenProfile }: AdminPageProps) {
   const [maintenanceNotice, setMaintenanceNotice] = useState(platformSettings.maintenanceNotice);
   const [hashtagsCsv, setHashtagsCsv] = useState(platformSettings.featuredHashtags.join(', '));
   const [savingSettings, setSavingSettings] = useState(false);
+  const [copiedParts, setCopiedParts] = useState<Set<number>>(new Set());
+
+  const normalizedRules = useMemo(
+    () => firestoreRulesText.replace(/\r\n/g, '\n').trimEnd(),
+    []
+  );
+  const rulesLines = useMemo(() => normalizedRules.split('\n'), [normalizedRules]);
+  const rulesLineCount = rulesLines.length;
+  const rulesChunks = useMemo(() => {
+    const chunkCount = 5;
+    const perChunk = Math.ceil(rulesLines.length / chunkCount);
+    const out: Array<{ index: number; startLine: number; endLine: number; text: string }> = [];
+    for (let i = 0; i < chunkCount; i++) {
+      const start = i * perChunk;
+      if (start >= rulesLines.length) break;
+      const slice = rulesLines.slice(start, start + perChunk);
+      out.push({
+        index: i + 1,
+        startLine: start + 1,
+        endLine: start + slice.length,
+        // Include trailing newline so pasting chunks sequentially keeps lines cleanly separated
+        text: slice.join('\n') + '\n',
+      });
+    }
+    return out;
+  }, [rulesLines]);
+
+  const deployCommand =
+    `echo '{"firestore":{"rules":"firestore.rules"}}' > firebase.json && npx --yes firebase-tools deploy --only firestore:rules --project hostelify-ddc5a`;
+
+  const copyWithFallback = async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fall through to legacy textarea copy for Android WebView / sandboxed iframes
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.className = 'fixed top-0 left-0 w-px h-px opacity-0 pointer-events-none';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleDownloadRules = () => {
+    try {
+      const blob = new Blob([normalizedRules + '\n'], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'firestore.rules';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast({
+        type: 'success',
+        title: 'Downloaded firestore.rules',
+        description: 'Check your Downloads folder, then upload it in Cloud Shell.',
+      });
+    } catch {
+      showToast({
+        type: 'info',
+        title: 'Download blocked on this view',
+        description: 'Use the 5 small Copy Part buttons below instead.',
+      });
+    }
+  };
+
+  const handleCopyText = async (text: string, label: string, partIndex?: number) => {
+    const ok = await copyWithFallback(text);
+    if (ok) {
+      if (typeof partIndex === 'number') {
+        setCopiedParts((prev) => new Set(prev).add(partIndex));
+      }
+      showToast({ type: 'success', title: `${label} copied` });
+    } else {
+      showToast({
+        type: 'info',
+        title: `Could not copy ${label}`,
+        description: 'Try opening Hostel Friend in Chrome on your phone and tapping again.',
+      });
+    }
+  };
 
   const loadAdminData = useCallback(async () => {
     if (!isAdmin) return;
@@ -846,69 +945,160 @@ export function AdminPage({ onOpenPost, onOpenProfile }: AdminPageProps) {
           </button>
         </form>
       ) : (
-        <form
-          onSubmit={handleSavePlatformSettings}
-          className="bg-surface-2 border border-hairline rounded-2xl p-6 space-y-5 max-w-xl"
-        >
-          <div className="flex items-center gap-2.5 pb-2 border-b border-hairline">
-            <Sliders className="w-4 h-4 text-accent-strong" />
-            <h2 className="font-display text-base font-semibold text-ink-2">
-              Global Platform Settings
-            </h2>
-          </div>
-
-          <label className="block text-xs font-medium text-ink-muted">
-            Max Upload Size (MB, 1–100)
-            <input
-              type="number"
-              min={1}
-              max={100}
-              value={maxUploadSizeMB}
-              onChange={(e) => setMaxUploadSizeMB(Number(e.target.value))}
-              className="mt-1.5 w-full rounded-xl bg-canvas-alt border border-hairline px-3.5 py-2.5 text-sm text-ink-2 focus:outline-none focus:border-accent-strong"
-            />
-          </label>
-
-          <label className="flex items-center justify-between gap-4 cursor-pointer py-1">
-            <span className="text-sm text-ink-2">Allow New Member Registrations</span>
-            <input
-              type="checkbox"
-              checked={allowNewRegistrations}
-              onChange={(e) => setAllowNewRegistrations(e.target.checked)}
-              className="w-4 h-4 accent-accent-strong"
-            />
-          </label>
-
-          <label className="block text-xs font-medium text-ink-muted">
-            Community Announcement Banner (optional)
-            <input
-              type="text"
-              maxLength={240}
-              value={maintenanceNotice}
-              onChange={(e) => setMaintenanceNotice(e.target.value)}
-              placeholder="Leave blank to hide banner"
-              className="mt-1.5 w-full rounded-xl bg-canvas-alt border border-hairline px-3.5 py-2.5 text-sm text-ink-2 focus:outline-none focus:border-accent-strong"
-            />
-          </label>
-
-          <label className="block text-xs font-medium text-ink-muted">
-            Featured Hashtags (comma separated)
-            <input
-              type="text"
-              value={hashtagsCsv}
-              onChange={(e) => setHashtagsCsv(e.target.value)}
-              className="mt-1.5 w-full rounded-xl bg-canvas-alt border border-hairline px-3.5 py-2.5 text-sm text-ink-2 focus:outline-none focus:border-accent-strong"
-            />
-          </label>
-
-          <button
-            type="submit"
-            disabled={savingSettings}
-            className="gold-gradient-btn px-5 py-2.5 rounded-xl text-xs font-semibold disabled:opacity-50"
+        <div className="space-y-5 max-w-xl">
+          <form
+            onSubmit={handleSavePlatformSettings}
+            className="bg-surface-2 border border-hairline rounded-2xl p-6 space-y-5"
           >
-            {savingSettings ? 'Saving...' : 'Save Platform Settings'}
-          </button>
-        </form>
+            <div className="flex items-center gap-2.5 pb-2 border-b border-hairline">
+              <Sliders className="w-4 h-4 text-accent-strong" />
+              <h2 className="font-display text-base font-semibold text-ink-2">
+                Global Platform Settings
+              </h2>
+            </div>
+
+            <label className="block text-xs font-medium text-ink-muted">
+              Max Upload Size (MB, 1–100)
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={maxUploadSizeMB}
+                onChange={(e) => setMaxUploadSizeMB(Number(e.target.value))}
+                className="mt-1.5 w-full rounded-xl bg-canvas-alt border border-hairline px-3.5 py-2.5 text-sm text-ink-2 focus:outline-none focus:border-accent-strong"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-4 cursor-pointer py-1">
+              <span className="text-sm text-ink-2">Allow New Member Registrations</span>
+              <input
+                type="checkbox"
+                checked={allowNewRegistrations}
+                onChange={(e) => setAllowNewRegistrations(e.target.checked)}
+                className="w-4 h-4 accent-accent-strong"
+              />
+            </label>
+
+            <label className="block text-xs font-medium text-ink-muted">
+              Community Announcement Banner (optional)
+              <input
+                type="text"
+                maxLength={240}
+                value={maintenanceNotice}
+                onChange={(e) => setMaintenanceNotice(e.target.value)}
+                placeholder="Leave blank to hide banner"
+                className="mt-1.5 w-full rounded-xl bg-canvas-alt border border-hairline px-3.5 py-2.5 text-sm text-ink-2 focus:outline-none focus:border-accent-strong"
+              />
+            </label>
+
+            <label className="block text-xs font-medium text-ink-muted">
+              Featured Hashtags (comma separated)
+              <input
+                type="text"
+                value={hashtagsCsv}
+                onChange={(e) => setHashtagsCsv(e.target.value)}
+                className="mt-1.5 w-full rounded-xl bg-canvas-alt border border-hairline px-3.5 py-2.5 text-sm text-ink-2 focus:outline-none focus:border-accent-strong"
+              />
+            </label>
+
+            <button
+              type="submit"
+              disabled={savingSettings}
+              className="gold-gradient-btn px-5 py-2.5 rounded-xl text-xs font-semibold disabled:opacity-50"
+            >
+              {savingSettings ? 'Saving...' : 'Save Platform Settings'}
+            </button>
+          </form>
+
+          {/* Private Admin-Only Firestore Rules Export */}
+          <div className="bg-surface-2 border border-hairline rounded-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-hairline">
+              <div className="flex items-center gap-2.5">
+                <FileCode2 className="w-4 h-4 text-accent-strong" />
+                <h2 className="font-display text-base font-semibold text-ink-2">
+                  Database Rules Export
+                </h2>
+              </div>
+              <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                {rulesLineCount} lines
+              </span>
+            </div>
+
+            <p className="text-xs text-ink-muted leading-relaxed">
+              Phone clipboards often cut off long files. Tap <span className="text-ink font-medium">Part 1</span> through <span className="text-ink font-medium">Part {rulesChunks.length}</span> one by one and paste each right below the previous one in Firebase Console → Firestore Rules, then tap <span className="text-ink font-medium">Publish</span>.
+            </p>
+
+            {/* 5 Small Phone-Friendly Copy Buttons */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {rulesChunks.map((chunk) => {
+                const done = copiedParts.has(chunk.index);
+                return (
+                  <button
+                    key={chunk.index}
+                    type="button"
+                    onClick={() =>
+                      void handleCopyText(
+                        chunk.text,
+                        `Part ${chunk.index} of ${rulesChunks.length}`,
+                        chunk.index
+                      )
+                    }
+                    className={`min-h-[44px] px-3.5 py-2.5 rounded-xl text-xs font-semibold border flex items-center justify-between gap-2 transition-colors ${
+                      done
+                        ? 'bg-emerald-500/12 border-emerald-400/40 text-emerald-300'
+                        : 'glass-btn text-ink'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      {done ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-accent shrink-0" />
+                      )}
+                      <span>Copy Part {chunk.index} of {rulesChunks.length}</span>
+                    </span>
+                    <span className="font-mono text-[10px] opacity-75 tabular-nums">
+                      L{chunk.startLine}–{chunk.endLine}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={handleDownloadRules}
+                className="gold-gradient-btn px-4 py-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-2"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download firestore.rules</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyText(normalizedRules + '\n', 'Full rules')}
+                className="glass-btn px-4 py-2.5 rounded-xl text-xs font-semibold text-ink inline-flex items-center gap-2"
+              >
+                <Copy className="w-3.5 h-3.5 text-accent" />
+                <span>Copy All at Once</span>
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-canvas-alt border border-hairline p-3 space-y-2">
+              <p className="text-[11px] font-mono text-ink-subtle break-all select-all">
+                {deployCommand}
+              </p>
+              <button
+                type="button"
+                onClick={() => void handleCopyText(deployCommand, 'Deploy command')}
+                className="text-xs font-semibold text-accent hover:underline inline-flex items-center gap-1.5"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy Cloud Shell Command</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
