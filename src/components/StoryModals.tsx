@@ -36,7 +36,7 @@ import { useToast } from '../context/ToastContext';
 import { Avatar } from './Avatar';
 import { formatRelativeTime } from '../utils/formatters';
 import { formatStoryExpiryRemaining } from '../utils/storyViewed';
-import { formatUserFriendlyError } from '../lib/firestoreError';
+import { formatUserFriendlyError, isPermissionDeniedError } from '../lib/firestoreError';
 import { useModalBackHandler } from '../lib/backNavigation';
 import { playSound } from '../utils/soundVfx';
 
@@ -847,11 +847,13 @@ export function StoryViewerModal({
       const items = await fetchStoryLikers(currentStory.id, currentStory.authorId);
       setLikers(items);
     } catch (err) {
-      showToast({
-        type: 'error',
-        title: 'Could not load likes',
-        description: formatUserFriendlyError(err),
-      });
+      setLikers([]);
+      if (!isPermissionDeniedError(err)) {
+        showToast({
+          type: 'info',
+          title: 'Likes list unavailable right now',
+        });
+      }
     } finally {
       setLoadingLikers(false);
     }
@@ -1240,7 +1242,9 @@ export function StoryViewerModal({
                 </div>
               ) : likers.length === 0 ? (
                 <p className="py-8 text-center text-xs text-ink-muted">
-                  No one has liked this story yet.
+                  {likesCount > 0
+                    ? 'Likes will appear here once synced.'
+                    : 'No one has liked this story yet.'}
                 </p>
               ) : (
                 likers.map((item) => (

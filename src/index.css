@@ -625,6 +625,219 @@
     0 0 12px var(--hf-accent-glow);
 }
 
+/* ── Lights On H-Building Startup Logo ── */
+.hf-splash-ambient {
+  background:
+    radial-gradient(circle at 50% 42%, rgba(47, 140, 255, 0.22), transparent 44%),
+    radial-gradient(circle at 50% 56%, rgba(244, 190, 79, 0.14), transparent 52%);
+}
+
+@keyframes hfLogoPop {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes hfWordmarkRise {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes hfWindowGlow {
+  0%, 100% {
+    opacity: 0.28;
+  }
+  45%, 70% {
+    opacity: 1;
+  }
+}
+
+@keyframes hfBridgeTravel {
+  0% {
+    opacity: 0;
+    transform: translateX(0);
+  }
+  30%, 70% {
+    opacity: 0.95;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+
+.hf-logo-pop {
+  animation: hfLogoPop 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.hf-wordmark-rise {
+  animation: hfWordmarkRise 360ms 60ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.hf-win {
+  animation: hfWindowGlow 1.15s ease-in-out infinite;
+}
+
+.hf-win-1 { animation-delay: 0ms; }
+.hf-win-2 { animation-delay: 140ms; }
+.hf-win-3 { animation-delay: 280ms; }
+.hf-win-4 { animation-delay: 420ms; }
+
+.hf-bridge-pulse {
+  animation: hfBridgeTravel 1.1s ease-in-out infinite;
+}
+
+/* ── Playful Offline Dancing Cartoon ── */
+.hf-offline-stage {
+  background:
+    radial-gradient(circle at 50% 42%, rgba(47, 140, 255, 0.2), transparent 46%),
+    radial-gradient(circle at 50% 72%, rgba(244, 190, 79, 0.14), transparent 42%);
+}
+
+@keyframes hfCartoonBounce {
+  0%, 100% {
+    transform: translateY(0) rotate(-3deg);
+  }
+  25% {
+    transform: translateY(-10px) rotate(0deg);
+  }
+  50% {
+    transform: translateY(0) rotate(3deg);
+  }
+  75% {
+    transform: translateY(-10px) rotate(0deg);
+  }
+}
+
+@keyframes hfShadowBounce {
+  0%, 50%, 100% {
+    transform: scaleX(1);
+    opacity: 0.65;
+  }
+  25%, 75% {
+    transform: scaleX(0.76);
+    opacity: 0.42;
+  }
+}
+
+@keyframes hfArmWaveLeft {
+  0%, 100% { transform: rotate(-10deg); }
+  50% { transform: rotate(22deg); }
+}
+
+@keyframes hfArmWaveRight {
+  0%, 100% { transform: rotate(12deg); }
+  50% { transform: rotate(-22deg); }
+}
+
+@keyframes hfLegTapLeft {
+  0%, 100% { transform: translateY(0) rotate(-5deg); }
+  50% { transform: translateY(-7px) rotate(6deg); }
+}
+
+@keyframes hfLegTapRight {
+  0%, 100% { transform: translateY(-7px) rotate(-6deg); }
+  50% { transform: translateY(0) rotate(5deg); }
+}
+
+@keyframes hfHeadBob {
+  0%, 100% { transform: translateY(0) rotate(-4deg); }
+  50% { transform: translateY(3px) rotate(4deg); }
+}
+
+@keyframes hfEyesBlink {
+  0%, 92%, 100% { transform: scaleY(1); }
+  95% { transform: scaleY(0.12); }
+}
+
+@keyframes hfBallBounce {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-30px); }
+}
+
+@keyframes hfNoteFloat {
+  0%, 100% {
+    opacity: 0.35;
+    transform: translateY(6px) rotate(-8deg) scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: translateY(-10px) rotate(10deg) scale(1.1);
+  }
+}
+
+@keyframes hfOfflineShake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-8px); }
+  40% { transform: translateX(8px); }
+  60% { transform: translateX(-5px); }
+  80% { transform: translateX(5px); }
+}
+
+.hf-cartoon-dance {
+  transform-origin: 110px 180px;
+  animation: hfCartoonBounce 1.1s ease-in-out infinite;
+}
+
+.hf-shadow-bounce {
+  transform-origin: 110px 192px;
+  animation: hfShadowBounce 1.1s ease-in-out infinite;
+}
+
+.hf-arm-left {
+  transform-origin: 78px 116px;
+  animation: hfArmWaveLeft 0.55s ease-in-out infinite;
+}
+
+.hf-arm-right {
+  transform-origin: 142px 116px;
+  animation: hfArmWaveRight 0.55s ease-in-out infinite;
+}
+
+.hf-leg-left {
+  transform-origin: 94px 148px;
+  animation: hfLegTapLeft 0.55s ease-in-out infinite;
+}
+
+.hf-leg-right {
+  transform-origin: 126px 148px;
+  animation: hfLegTapRight 0.55s ease-in-out infinite;
+}
+
+.hf-head-bob {
+  transform-origin: 110px 102px;
+  animation: hfHeadBob 0.55s ease-in-out infinite;
+}
+
+.hf-eyes-blink {
+  transform-origin: 110px 76px;
+  animation: hfEyesBlink 3.4s ease-in-out infinite;
+}
+
+.hf-ball-bounce {
+  transform-origin: 176px 176px;
+  animation: hfBallBounce 0.68s cubic-bezier(0.28, 0.84, 0.42, 1) infinite;
+}
+
+.hf-note-1 { animation: hfNoteFloat 1.5s ease-in-out infinite; }
+.hf-note-2 { animation: hfNoteFloat 1.8s 0.35s ease-in-out infinite; }
+.hf-note-3 { animation: hfNoteFloat 1.6s 0.7s ease-in-out infinite; }
+
+.hf-shake {
+  animation: hfOfflineShake 0.42s ease-in-out;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;

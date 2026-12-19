@@ -28,6 +28,7 @@ import {
   subscribeUserPollVotes,
 } from '../services/pollService';
 import {
+  getLocalLikedStoryIds,
   subscribeActiveStories,
   subscribeUserLikedStoryIds,
   toggleLikeStory,
@@ -122,7 +123,9 @@ export function FeedPage({
     loadViewedStoryIds(profile?.uid)
   );
   const [nowTick, setNowTick] = useState(() => Date.now());
-  const [likedStoryIds, setLikedStoryIds] = useState<Set<string>>(new Set());
+  const [likedStoryIds, setLikedStoryIds] = useState<Set<string>>(() =>
+    getLocalLikedStoryIds(profile?.uid)
+  );
   const [addStoryOpen, setAddStoryOpen] = useState(false);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [bannerImgSrc, setBannerImgSrc] = useState(

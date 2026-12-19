@@ -23,6 +23,7 @@ import { getUserProfile } from './services/userService';
 import { AppView, NotificationItem, UserProfile } from './types';
 import { Layout } from './components/Layout';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { HostelFriendLogoLoader } from './components/HostelFriendLogoLoader';
 import { LandingPage } from './pages/LandingPage';
 import { AuthPage } from './pages/AuthPage';
 import { FeedPage } from './pages/FeedPage';
@@ -693,23 +694,7 @@ function HostelverseRouter() {
   };
 
   if (!authReady) {
-    return (
-      <div className="min-h-screen bg-canvas-alt flex flex-col items-center justify-center gap-4">
-        <img
-          src="/icons/icon-192.png"
-          alt="Hostel Friend"
-          className="w-16 h-16 rounded-2xl object-cover border border-hairline-strong shadow-lg"
-        />
-        <div className="text-center">
-          <p className="font-display font-bold text-lg tracking-tight text-ink-2">
-            Hostel Friend
-          </p>
-          <p className="mt-0.5 text-[11px] tracking-[0.16em] uppercase text-accent">
-            Connect • Share • Discover
-          </p>
-        </div>
-      </div>
-    );
+    return <HostelFriendLogoLoader />;
   }
 
   if (view === 'auth' || (firebaseUser && (needsVerification || needsOnboarding))) {

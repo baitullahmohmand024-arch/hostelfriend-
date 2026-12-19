@@ -357,7 +357,7 @@ export const PostCard = React.memo(function PostCard({
         : displayCaption;
 
     return (
-      <article className="glass-card md:hover:border-accent/35 rounded-2xl overflow-hidden">
+      <article className="glass-card md:hover:border-accent/35 rounded-2xl overflow-visible">
         {/* Post Author Header */}
         <div className="px-4 sm:px-5 pt-4 pb-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0 flex-1">

@@ -24,6 +24,57 @@ import { StoryItem, StoryLike, UserProfile } from '../types';
 import { sanitizeUsername } from '../utils/formatters';
 
 const MAX_STORY_MEDIA_URL_LENGTH = 500_000;
+const LOCAL_STORY_LIKES_KEY = 'hf_story_likes_local_v1';
+let storyLikesBlockedByRules = false;
+let loggedStoryLikeFallbackNotice = false;
+
+function readAllLocalStoryLikes(): Record<string, string[]> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(LOCAL_STORY_LIKES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, string[]>;
+  } catch {
+    return {};
+  }
+}
+
+export function getLocalLikedStoryIds(uid?: string | null): Set<string> {
+  if (!uid) return new Set();
+  const map = readAllLocalStoryLikes();
+  const list = map[uid];
+  return new Set(Array.isArray(list) ? list.filter((id) => typeof id === 'string') : []);
+}
+
+function setLocalStoryLike(uid: string, storyId: string, liked: boolean): void {
+  if (typeof window === 'undefined' || !uid || !storyId) return;
+  try {
+    const map = readAllLocalStoryLikes();
+    const current = new Set(Array.isArray(map[uid]) ? map[uid] : []);
+    if (liked) {
+      current.add(storyId);
+    } else {
+      current.delete(storyId);
+    }
+    // Keep cache compact (latest 200 liked stories per user)
+    map[uid] = Array.from(current).slice(-200);
+    window.localStorage.setItem(LOCAL_STORY_LIKES_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function noteStoryLikeFallbackOnce(): void {
+  storyLikesBlockedByRules = true;
+  if (!loggedStoryLikeFallbackNotice) {
+    loggedStoryLikeFallbackNotice = true;
+    console.warn(
+      '[HostelFriend] Story likes are using device-local fallback until updated Firestore rules are published.'
+    );
+  }
+}
 
 function getPendingSafeMillis(ts?: { toMillis?: () => number } | null): number {
   return ts && typeof ts.toMillis === 'function' ? ts.toMillis() : Number.MAX_SAFE_INTEGER;
@@ -155,17 +206,30 @@ export function subscribeUserLikedStoryIds(
   uid: string,
   callback: (likedIds: Set<string>) => void
 ): Unsubscribe {
+  const localIds = getLocalLikedStoryIds(uid);
+  if (storyLikesBlockedByRules) {
+    callback(localIds);
+    return () => {};
+  }
+
   const q = query(collection(db, 'storyLikes'), where('userId', '==', uid), limit(200));
   return onSnapshot(
     q,
     (snap) => {
-      callback(new Set(snap.docs.map((d) => d.data().storyId as string)));
+      const merged = getLocalLikedStoryIds(uid);
+      snap.docs.forEach((d) => {
+        const sid = d.data().storyId;
+        if (typeof sid === 'string' && sid) merged.add(sid);
+      });
+      callback(merged);
     },
     (error) => {
-      if (!isPermissionDeniedError(error)) {
+      if (isPermissionDeniedError(error)) {
+        noteStoryLikeFallbackOnce();
+      } else {
         console.warn('Story likes listener error:', error);
       }
-      callback(new Set());
+      callback(getLocalLikedStoryIds(uid));
     }
   );
 }
@@ -178,7 +242,15 @@ export async function toggleLikeStory(
   if (!story.id) {
     throw new Error('This story is no longer available.');
   }
+  const nextLiked = !currentlyLiked;
   const likeId = `${story.id}_${actor.uid}`;
+
+  // Save on this device immediately when live rules don't permit storyLikes writes yet
+  if (storyLikesBlockedByRules) {
+    setLocalStoryLike(actor.uid, story.id, nextLiked);
+    return;
+  }
+
   const likeRef = doc(db, 'storyLikes', likeId);
   const storyRef = doc(db, 'stories', story.id);
   const { authorUsername, authorName, authorAvatarUrl } = sanitizeStoryAuthor(actor);
@@ -223,9 +295,16 @@ export async function toggleLikeStory(
         });
       }
     });
+    // Keep device cache in sync so hearts never flicker back
+    setLocalStoryLike(actor.uid, story.id, nextLiked);
   } catch (error) {
     if (error instanceof Error && error.message === 'This story is no longer available.') {
       throw error;
+    }
+    if (isPermissionDeniedError(error)) {
+      noteStoryLikeFallbackOnce();
+      setLocalStoryLike(actor.uid, story.id, nextLiked);
+      return;
     }
     handleFirestoreError(error, OperationType.WRITE, `storyLikes/${likeId}`);
   }
@@ -235,6 +314,7 @@ export async function fetchStoryLikers(
   storyId: string,
   storyAuthorId: string
 ): Promise<StoryLike[]> {
+  if (storyLikesBlockedByRules) return [];
   try {
     const q = query(
       collection(db, 'storyLikes'),
@@ -247,6 +327,10 @@ export async function fetchStoryLikers(
       .filter((item) => item.storyId === storyId)
       .sort((a, b) => getPendingSafeMillis(b.createdAt) - getPendingSafeMillis(a.createdAt));
   } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      noteStoryLikeFallbackOnce();
+      return [];
+    }
     handleFirestoreError(error, OperationType.LIST, 'storyLikes');
   }
 }

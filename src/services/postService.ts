@@ -16,7 +16,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
 import {
   handleFirestoreError,
   isPermissionDeniedError,
@@ -43,6 +43,67 @@ import { createAppNotification } from './notificationService';
 import { isLegacyVoteCommentText } from './pollService';
 
 const REACTION_KEYS: ReadonlyArray<ReactionType> = ['like', 'love', 'haha', 'wow', 'sad', 'care'];
+const LOCAL_POST_REACTIONS_KEY = 'hf_post_reactions_local_v1';
+let reactionsBlockedByLegacyRules = false;
+let loggedReactionFallbackNotice = false;
+
+function readAllLocalPostReactions(): Record<string, Record<string, ReactionType>> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(LOCAL_POST_REACTIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, Record<string, ReactionType>>;
+  } catch {
+    return {};
+  }
+}
+
+function getLocalPostReactionsMap(uid?: string | null): Map<string, ReactionType> {
+  const result = new Map<string, ReactionType>();
+  if (!uid) return result;
+  const all = readAllLocalPostReactions();
+  const userMap = all[uid];
+  if (!userMap || typeof userMap !== 'object' || Array.isArray(userMap)) return result;
+  Object.entries(userMap).forEach(([postId, rawType]) => {
+    if (postId && typeof rawType === 'string' && REACTION_KEYS.includes(rawType as ReactionType)) {
+      result.set(postId, rawType as ReactionType);
+    }
+  });
+  return result;
+}
+
+function setLocalPostReaction(uid: string, postId: string, reaction: ReactionType | null): void {
+  if (typeof window === 'undefined' || !uid || !postId) return;
+  try {
+    const all = readAllLocalPostReactions();
+    const userMap: Record<string, ReactionType> =
+      all[uid] && typeof all[uid] === 'object' && !Array.isArray(all[uid]) ? { ...all[uid] } : {};
+    if (reaction) {
+      userMap[postId] = reaction;
+    } else {
+      delete userMap[postId];
+    }
+    // Cap stored entries per user to keep localStorage lightweight
+    const entries = Object.entries(userMap);
+    all[uid] =
+      entries.length > 400 ? Object.fromEntries(entries.slice(entries.length - 400)) : userMap;
+    window.localStorage.setItem(LOCAL_POST_REACTIONS_KEY, JSON.stringify(all));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function noteReactionLegacyFallbackOnce(): void {
+  reactionsBlockedByLegacyRules = true;
+  if (!loggedReactionFallbackNotice) {
+    loggedReactionFallbackNotice = true;
+    console.warn(
+      '[HostelFriend] Using legacy-rules reaction fallback; all 6 reaction types are saved locally until updated Firestore rules are published.'
+    );
+  }
+}
 
 function sanitizePostAuthor(author: UserProfile): {
   authorUsername: string;
@@ -398,15 +459,29 @@ export async function getUserPostReactions(uid: string): Promise<Map<string, Rea
   try {
     const q = query(collection(db, 'likes'), where('userId', '==', uid), limit(500));
     const snap = await getDocs(q);
+    const localReactions = getLocalPostReactionsMap(uid);
     const reactions = new Map<string, ReactionType>();
     snap.docs.forEach((docSnap) => {
       const data = docSnap.data() as { postId?: string; reactionType?: string };
-      if (data.postId) {
+      if (!data.postId) return;
+      const hasServerType =
+        typeof data.reactionType === 'string' &&
+        REACTION_KEYS.includes(data.reactionType as ReactionType);
+      const localChoice = localReactions.get(data.postId);
+      // Prefer server reactionType when present; otherwise preserve user's locally chosen emoji
+      if (hasServerType && !reactionsBlockedByLegacyRules) {
+        reactions.set(data.postId, normalizeReactionType(data.reactionType));
+      } else if (localChoice) {
+        reactions.set(data.postId, localChoice);
+      } else {
         reactions.set(data.postId, normalizeReactionType(data.reactionType));
       }
     });
     return reactions;
   } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      return getLocalPostReactionsMap(uid);
+    }
     handleFirestoreError(error, OperationType.LIST, 'likes');
   }
 }
@@ -435,6 +510,166 @@ export async function reactToPost(
   const safeAvatar = safeAuthor.authorAvatarUrl;
   const safeUsername = safeAuthor.authorUsername;
   const safeName = safeAuthor.authorName;
+
+  const runLegacyReactionTransaction = async (): Promise<ReactToPostResult> => {
+    const localMap = getLocalPostReactionsMap(actor.uid);
+    const localPrevious = localMap.get(post.id) || null;
+
+    const legacyOutcome = await runTransaction(db, async (transaction) => {
+      const [postSnap, likeSnap] = await Promise.all([
+        transaction.get(postRef),
+        transaction.get(likeRef),
+      ]);
+
+      if (!postSnap.exists()) {
+        throw new Error('This post is no longer available.');
+      }
+
+      const livePost = postSnap.data() as Post;
+      const existingLikes = Math.max(0, Math.floor(Number(livePost.likesCount) || 0));
+      const serverData = likeSnap.exists()
+        ? (likeSnap.data() as { reactionType?: string })
+        : null;
+      const serverHasType =
+        serverData &&
+        typeof serverData.reactionType === 'string' &&
+        REACTION_KEYS.includes(serverData.reactionType as ReactionType);
+      const previousReaction: ReactionType | null = likeSnap.exists()
+        ? localPrevious || (serverHasType ? normalizeReactionType(serverData.reactionType) : 'like')
+        : null;
+
+      // Removing reaction
+      if (targetReaction === null || targetReaction === previousReaction) {
+        if (!likeSnap.exists()) {
+          return {
+            result: {
+              previousReaction: null,
+              nextReaction: null,
+              nextLikesCount: existingLikes,
+              nextReactionCounts: reconcileReactionCountsToTotal(
+                normalizePostReactionCounts(livePost),
+                existingLikes,
+                'like'
+              ),
+            },
+            notify: null as { recipientId: string; reactionType: ReactionType } | null,
+          };
+        }
+        const nextLikes = existingLikes >= 1 ? existingLikes - 1 : 0;
+        const computed = computeNextReactionState(livePost, previousReaction, null);
+        transaction.delete(likeRef);
+        transaction.update(postRef, {
+          likesCount: nextLikes,
+          updatedAt: serverTimestamp(),
+        });
+        return {
+          result: {
+            previousReaction,
+            nextReaction: null,
+            nextLikesCount: nextLikes,
+            nextReactionCounts: reconcileReactionCountsToTotal(
+              computed.nextReactionCounts,
+              nextLikes,
+              'like'
+            ),
+          },
+          notify: null as { recipientId: string; reactionType: ReactionType } | null,
+        };
+      }
+
+      const chosenReaction: ReactionType = REACTION_KEYS.includes(targetReaction)
+        ? targetReaction
+        : 'like';
+
+      // Switching reaction on an already-reacted post (keep server count, update chosen emoji locally!)
+      if (likeSnap.exists()) {
+        const baseCounts = normalizePostReactionCounts({
+          likesCount: existingLikes,
+          reactionCounts: post.reactionCounts || livePost.reactionCounts,
+        });
+        if (previousReaction && baseCounts[previousReaction] > 0) {
+          baseCounts[previousReaction] -= 1;
+        }
+        baseCounts[chosenReaction] = (baseCounts[chosenReaction] || 0) + 1;
+        return {
+          result: {
+            previousReaction,
+            nextReaction: chosenReaction,
+            nextLikesCount: existingLikes,
+            nextReactionCounts: reconcileReactionCountsToTotal(
+              baseCounts,
+              existingLikes,
+              chosenReaction
+            ),
+          },
+          notify: null as { recipientId: string; reactionType: ReactionType } | null,
+        };
+      }
+
+      // Adding a new reaction (write real 4-field like doc + likesCount to Firestore, keep exact emoji locally!)
+      const nextLikes = existingLikes + 1;
+      const computed = computeNextReactionState(livePost, null, chosenReaction);
+      transaction.set(likeRef, {
+        id: likeId,
+        postId: post.id,
+        userId: actor.uid,
+        createdAt: serverTimestamp(),
+      });
+      transaction.update(postRef, {
+        likesCount: nextLikes,
+        updatedAt: serverTimestamp(),
+      });
+
+      return {
+        result: {
+          previousReaction: null,
+          nextReaction: chosenReaction,
+          nextLikesCount: nextLikes,
+          nextReactionCounts: reconcileReactionCountsToTotal(
+            computed.nextReactionCounts,
+            nextLikes,
+            chosenReaction
+          ),
+        },
+        notify:
+          livePost.authorId !== actor.uid
+            ? { recipientId: livePost.authorId, reactionType: chosenReaction }
+            : null,
+      };
+    });
+
+    // Save the user's exact reaction emoji locally so refreshes & switches never revert to 👍
+    setLocalPostReaction(actor.uid, post.id, legacyOutcome.result.nextReaction);
+
+    if (legacyOutcome.notify) {
+      const { title, actionPhrase } = formatReactionNotificationAction(
+        legacyOutcome.notify.reactionType
+      );
+      void createAppNotification({
+        recipientId: legacyOutcome.notify.recipientId,
+        actor,
+        type: 'POST_LIKE',
+        title,
+        body: `${safeName} ${actionPhrase}`,
+        message: actionPhrase,
+        postId: post.id,
+        relatedPostId: post.id,
+        dedupeKey: `like:${actor.uid}:${post.id}`,
+      }).catch((err) => {
+        console.warn('Legacy reaction notification skipped:', err);
+      });
+    }
+
+    return legacyOutcome.result;
+  };
+
+  if (reactionsBlockedByLegacyRules) {
+    try {
+      return await runLegacyReactionTransaction();
+    } catch (legacyError) {
+      handleFirestoreError(legacyError, OperationType.WRITE, `likes/${likeId}`);
+    }
+  }
 
   try {
     const outcome = await runTransaction(db, async (transaction) => {
@@ -563,6 +798,8 @@ export async function reactToPost(
       };
     });
 
+    setLocalPostReaction(actor.uid, post.id, outcome.result.nextReaction);
+
     if (outcome.notify) {
       const { title, actionPhrase } = formatReactionNotificationAction(outcome.notify.reactionType);
       void createAppNotification({
@@ -586,124 +823,10 @@ export async function reactToPost(
       handleFirestoreError(error, OperationType.WRITE, `likes/${likeId}`);
     }
 
-    // Legacy rules fallback: currently deployed rules on hostelify-ddc5a may only permit
-    // the 4-field like doc { id, postId, userId, createdAt } and { likesCount, updatedAt } on posts.
+    noteReactionLegacyFallbackOnce();
+
     try {
-      const legacyOutcome = await runTransaction(db, async (transaction) => {
-        const [postSnap, likeSnap] = await Promise.all([
-          transaction.get(postRef),
-          transaction.get(likeRef),
-        ]);
-
-        if (!postSnap.exists()) {
-          throw new Error('This post is no longer available.');
-        }
-
-        const livePost = postSnap.data() as Post;
-        const existingLikes = Math.max(0, Math.floor(Number(livePost.likesCount) || 0));
-        const previousReaction = likeSnap.exists()
-          ? normalizeReactionType((likeSnap.data() as { reactionType?: string }).reactionType)
-          : null;
-
-        if (targetReaction === null || targetReaction === previousReaction) {
-          if (!likeSnap.exists()) {
-            return {
-              result: {
-                previousReaction: null,
-                nextReaction: null,
-                nextLikesCount: existingLikes,
-                nextReactionCounts: reconcileReactionCountsToTotal(
-                  normalizePostReactionCounts(livePost),
-                  existingLikes,
-                  'like'
-                ),
-              },
-              notifyAuthorId: null as string | null,
-            };
-          }
-          const nextLikes = existingLikes >= 1 ? existingLikes - 1 : 0;
-          const computed = computeNextReactionState(livePost, previousReaction, null);
-          transaction.delete(likeRef);
-          transaction.update(postRef, {
-            likesCount: nextLikes,
-            updatedAt: serverTimestamp(),
-          });
-          return {
-            result: {
-              previousReaction,
-              nextReaction: null,
-              nextLikesCount: nextLikes,
-              nextReactionCounts: reconcileReactionCountsToTotal(
-                computed.nextReactionCounts,
-                nextLikes,
-                'like'
-              ),
-            },
-            notifyAuthorId: null as string | null,
-          };
-        }
-
-        if (likeSnap.exists()) {
-          return {
-            result: {
-              previousReaction,
-              nextReaction: previousReaction,
-              nextLikesCount: existingLikes,
-              nextReactionCounts: reconcileReactionCountsToTotal(
-                normalizePostReactionCounts(livePost),
-                existingLikes,
-                previousReaction || 'like'
-              ),
-            },
-            notifyAuthorId: null as string | null,
-          };
-        }
-
-        const nextLikes = existingLikes + 1;
-        const computed = computeNextReactionState(livePost, null, 'like');
-        transaction.set(likeRef, {
-          id: likeId,
-          postId: post.id,
-          userId: actor.uid,
-          createdAt: serverTimestamp(),
-        });
-        transaction.update(postRef, {
-          likesCount: nextLikes,
-          updatedAt: serverTimestamp(),
-        });
-
-        return {
-          result: {
-            previousReaction: null,
-            nextReaction: 'like' as ReactionType,
-            nextLikesCount: nextLikes,
-            nextReactionCounts: reconcileReactionCountsToTotal(
-              computed.nextReactionCounts,
-              nextLikes,
-              'like'
-            ),
-          },
-          notifyAuthorId: livePost.authorId !== actor.uid ? livePost.authorId : null,
-        };
-      });
-
-      if (legacyOutcome.notifyAuthorId && legacyOutcome.result.nextReaction !== null) {
-        void createAppNotification({
-          recipientId: legacyOutcome.notifyAuthorId,
-          actor,
-          type: 'POST_LIKE',
-          title: 'New Like',
-          body: `${safeName} liked your post.`,
-          message: 'liked your post.',
-          postId: post.id,
-          relatedPostId: post.id,
-          dedupeKey: `like:${actor.uid}:${post.id}`,
-        }).catch((err) => {
-          console.warn('Legacy reaction notification skipped:', err);
-        });
-      }
-
-      return legacyOutcome.result;
+      return await runLegacyReactionTransaction();
     } catch (legacyError) {
       handleFirestoreError(legacyError, OperationType.WRITE, `likes/${likeId}`);
     }
@@ -727,13 +850,25 @@ export async function fetchPostReactions(
   try {
     const q = query(collection(db, 'likes'), where('postId', '==', postId), limit(safeLimit));
     const snap = await getDocs(q);
+    const currentUid = auth.currentUser?.uid;
+    const localReactions = getLocalPostReactionsMap(currentUid);
     const records: PostReaction[] = snap.docs.map((docSnap) => {
       const data = docSnap.data() as Partial<PostReaction>;
+      const hasServerType =
+        typeof data.reactionType === 'string' &&
+        REACTION_KEYS.includes(data.reactionType as ReactionType);
+      const localOverride =
+        currentUid && data.userId === currentUid ? localReactions.get(data.postId || postId) : null;
       return {
         id: data.id || docSnap.id,
         postId: data.postId || postId,
         userId: data.userId || '',
-        reactionType: normalizeReactionType(data.reactionType),
+        reactionType:
+          !hasServerType && localOverride
+            ? localOverride
+            : reactionsBlockedByLegacyRules && localOverride
+              ? localOverride
+              : normalizeReactionType(data.reactionType),
         userUsername: data.userUsername,
         userName: data.userName,
         userAvatarUrl: data.userAvatarUrl,

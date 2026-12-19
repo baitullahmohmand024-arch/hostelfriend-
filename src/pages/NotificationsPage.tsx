@@ -103,6 +103,22 @@ export function NotificationsPage({
     () => getBrowserNotificationPermission()
   );
   const [pushSupport, setPushSupport] = useState<PushSupportState>('supported');
+  const [pushPromptDismissed, setPushPromptDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('hf_push_prompt_dismissed_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const handleDismissPushPrompt = () => {
+    setPushPromptDismissed(true);
+    try {
+      localStorage.setItem('hf_push_prompt_dismissed_v1', '1');
+    } catch {
+      // Ignore storage errors
+    }
+  };
 
   useEffect(() => {
     void getNotificationPermissionState().then(setBrowserPermission);
@@ -372,34 +388,40 @@ export function NotificationsPage({
         </div>
       </div>
 
-      {/* Optional Push Prompt Card */}
-      {pushSupport === 'supported' &&
+      {/* Optional calm, permanently dismissible push alert toggle */}
+      {!pushPromptDismissed &&
+        pushSupport === 'supported' &&
         (browserPermission === 'default' ||
           (browserPermission === 'granted' &&
             notificationPreferences !== null &&
             !notificationPreferences.pushEnabled)) && (
-        <div className="rounded-2xl glass-card border-accent/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <div className="w-9 h-9 rounded-xl bg-accent/15 border border-accent/35 flex items-center justify-center shrink-0">
+        <div className="rounded-2xl glass-card border-hairline px-4 py-3 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-accent/15 border border-accent/30 flex items-center justify-center shrink-0">
               <BellRing className="w-4 h-4 text-accent" />
             </div>
-            <div>
-              <p className="text-sm font-semibold text-ink">
-                Get real-time alerts even when Hostel Friend is closed
-              </p>
-              <p className="text-xs text-ink-muted mt-0.5">
-                Enable push notifications for instant messages, friend requests, and replies.
-              </p>
-            </div>
+            <p className="text-xs text-ink-2 min-w-0">
+              Want instant alerts when messages arrive?
+            </p>
           </div>
-          <button
-            type="button"
-            disabled={enablingPush}
-            onClick={handleEnablePush}
-            className="gold-gradient-btn px-4 py-2 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 disabled:opacity-50"
-          >
-            {enablingPush ? 'Enabling...' : 'Enable Push'}
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={enablingPush}
+              onClick={handleEnablePush}
+              className="gold-gradient-btn px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap disabled:opacity-50"
+            >
+              {enablingPush ? 'Turning on...' : 'Turn on'}
+            </button>
+            <button
+              type="button"
+              onClick={handleDismissPushPrompt}
+              aria-label="Hide alert reminder"
+              className="p-1.5 rounded-lg text-ink-muted hover:text-ink hover:bg-hover-tint"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       )}
 

@@ -128,6 +128,76 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 const DRAFT_KEY = 'hostelverse_onboarding_draft';
+const CACHED_PROFILE_KEY = 'hf_cached_profile_v1';
+
+interface CachedProfileSnapshot {
+  uid: string;
+  profile: UserProfile;
+  isAdmin: boolean;
+  savedAt: number;
+}
+
+function readCachedProfileSnapshot(expectedUid: string): CachedProfileSnapshot | null {
+  if (typeof window === 'undefined' || !expectedUid) return null;
+  try {
+    const raw = window.localStorage.getItem(CACHED_PROFILE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedProfileSnapshot>;
+    if (
+      !parsed ||
+      parsed.uid !== expectedUid ||
+      !parsed.profile ||
+      parsed.profile.uid !== expectedUid
+    ) {
+      return null;
+    }
+    return {
+      uid: expectedUid,
+      profile: {
+        ...parsed.profile,
+        // Never hydrate plain JSON objects where Firestore Timestamp methods may be expected
+        createdAt: null,
+        updatedAt: null,
+      },
+      isAdmin: Boolean(parsed.isAdmin),
+      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedProfileSnapshot(uid: string, prof: UserProfile | null, adminFlag: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!uid || !prof) {
+      window.localStorage.removeItem(CACHED_PROFILE_KEY);
+      return;
+    }
+    const payload: CachedProfileSnapshot = {
+      uid,
+      profile: {
+        ...prof,
+        createdAt: null,
+        updatedAt: null,
+      },
+      isAdmin: adminFlag,
+      savedAt: Date.now(),
+    };
+    window.localStorage.setItem(CACHED_PROFILE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearCachedProfileSnapshot(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(CACHED_PROFILE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 const DEFAULT_PLATFORM: PlatformSettings = {
   maxUploadSizeMB: 25,
@@ -202,6 +272,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     setProfile(prof);
     setIsAdmin(adminFlag);
+    writeCachedProfileSnapshot(user.uid, prof, adminFlag);
 
     // Hydrate secondary settings and preferences without blocking initial render
     void Promise.all([
@@ -241,6 +312,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const unsub = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       if (user) {
+        // Paint cached profile immediately when uid matches for instant startup feel
+        const cached = readCachedProfileSnapshot(user.uid);
+        if (cached) {
+          setProfile(cached.profile);
+          setIsAdmin(cached.isAdmin);
+          setAuthReady(true);
+        }
+
         try {
           const loadedProfile = await loadUserRecords(user);
           if (!loadedProfile && isUserVerified(user)) {
@@ -259,6 +338,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 });
                 setProfile(created.profile);
                 setPrivateSettings(created.settings);
+                writeCachedProfileSnapshot(user.uid, created.profile, false);
                 const prefs = await getOrInitNotificationPreferences(user.uid);
                 setNotificationPreferences(prefs);
                 localStorage.removeItem(DRAFT_KEY);
@@ -269,11 +349,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             }
           }
         } catch {
-          setProfile(null);
-          setPrivateSettings(null);
-          setNotificationPreferences(null);
+          // Keep cached shell intact if temporarily offline while refreshing
+          if (!cached) {
+            setProfile(null);
+            setPrivateSettings(null);
+            setNotificationPreferences(null);
+          }
         }
       } else {
+        clearCachedProfileSnapshot();
         setProfile(null);
         setPrivateSettings(null);
         setNotificationPreferences(null);
@@ -799,6 +883,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       await unregisterCurrentFcmToken(uid);
     }
     localStorage.removeItem(DRAFT_KEY);
+    clearCachedProfileSnapshot();
     setPendingDraft(null);
     setRealtimeNotifications([]);
     setOlderNotifications([]);

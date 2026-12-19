@@ -287,7 +287,7 @@ export async function registerFcmTokenForUser(
       if (support !== 'supported') {
         return {
           ok: false,
-          reason: 'Push notifications are unavailable on this Android build.',
+          reason: 'Device alerts are not ready on this version yet. Your in-app notifications still arrive right away.',
         };
       }
 
@@ -303,18 +303,18 @@ export async function registerFcmTokenForUser(
           ok: false,
           reason:
             perm.receive === 'denied'
-              ? 'Notification permission is off in Android App Info -> Notifications. Enable it there and try again.'
-              : 'Notification permission not granted yet.',
+              ? 'Notifications are turned off in your phone settings. You can switch them on anytime under App Info -> Notifications.'
+              : 'Notification alerts stay paused until you choose to allow them.',
         };
       }
 
       await ensureAndroidNotificationChannels();
       const { token } = await FirebaseMessaging.getToken();
       if (!token) {
+        console.warn('[HostelFriend][Push] Android FCM token returned empty.');
         return {
           ok: false,
-          reason:
-            'Could not obtain an Android push token. Ensure google-services.json and Google Play services are configured.',
+          reason: 'Phone alerts are unavailable right now. Your in-app notifications will still arrive.',
         };
       }
 
@@ -322,10 +322,13 @@ export async function registerFcmTokenForUser(
         await upsertFcmTokenRecord(uid, token);
       } catch (saveErr) {
         if (isPermissionDeniedError(saveErr)) {
+          console.warn(
+            '[HostelFriend][Push] Saving Android push token was rejected by Firestore rules.'
+          );
           return {
             ok: false,
             reason:
-              'Could not save this Android device token due to Firestore permissions. Publish the updated firestore.rules (allowing android-app tokens) to hostelify-ddc5a.',
+              'Phone alerts are temporarily unavailable on this device. Your in-app notifications still work as usual.',
           };
         }
         throw saveErr;
@@ -337,34 +340,34 @@ export async function registerFcmTokenForUser(
     if (support === 'ios-needs-install') {
       return {
         ok: false,
-        reason: 'On iPhone/iPad, tap Share -> Add to Home Screen first to enable push notifications.',
+        reason: 'Add Hostel Friend to your Home Screen to get instant alerts on iPhone or iPad.',
       };
     }
     if (support === 'missing-vapid') {
       return {
         ok: false,
-        reason: 'Firebase Web Push VAPID key (VITE_FIREBASE_VAPID_KEY) is not configured yet.',
+        reason: 'Device alerts are not switched on for this app yet. Your in-app notifications still work.',
       };
     }
     if (support === 'insecure-context') {
       return {
         ok: false,
-        reason: 'Push notifications require an HTTPS connection.',
+        reason: 'Instant alerts need a secure HTTPS connection.',
       };
     }
     if (support !== 'supported') {
       return {
         ok: false,
-        reason: 'Push notifications are not supported in this browser or embedded frame.',
+        reason: 'Instant alerts are not available in this browser right now.',
       };
     }
 
     const vapidKey = getConfiguredVapidKey();
     if (!isValidVapidPublicKeyFormat(vapidKey)) {
+      console.warn('[HostelFriend][Push] Web Push key format is invalid.');
       return {
         ok: false,
-        reason:
-          'VITE_FIREBASE_VAPID_KEY format is invalid. Paste the public Web Push certificate key from Firebase Console without quotes or spaces.',
+        reason: 'Device alerts are not ready right now. Your in-app notifications still work.',
       };
     }
 
@@ -377,8 +380,8 @@ export async function registerFcmTokenForUser(
         ok: false,
         reason:
           permission === 'denied'
-            ? 'Notification permission is blocked in browser site settings. Tap the lock/site icon in Chrome and allow Notifications.'
-            : 'Notification permission not granted yet.',
+            ? 'Notifications are blocked in your browser settings. You can allow them anytime from the address bar icon.'
+            : 'Notification alerts stay paused until you choose to allow them.',
       };
     }
 
@@ -410,34 +413,39 @@ export async function registerFcmTokenForUser(
     }
 
     if (!token) {
-      return { ok: false, reason: 'Could not retrieve a device push token.' };
+      return {
+        ok: false,
+        reason: 'Could not connect alerts on this device right now. Your in-app notifications still work.',
+      };
     }
 
     try {
       await upsertFcmTokenRecord(uid, token);
     } catch (saveErr) {
       if (isPermissionDeniedError(saveErr)) {
+        console.warn('[HostelFriend][Push] Saving web push token was rejected by Firestore rules.');
         return {
           ok: false,
           reason:
-            'Could not save your push token due to Firestore permissions. Publish the updated firestore.rules to hostelify-ddc5a and try again.',
+            'Device alerts are temporarily unavailable right now. Your in-app notifications still work as usual.',
         };
       }
       throw saveErr;
     }
     return { ok: true, token };
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : 'Unable to register device for push alerts.';
+    const rawMsg = err instanceof Error ? err.message : 'Unable to enable push alerts.';
+    console.warn('[HostelFriend][Push] Registration failed:', rawMsg);
     if (/fcmregistrations|firebaseinstallations|token-subscribe-failed|403|PERMISSION_DENIED/i.test(rawMsg)) {
       return {
         ok: false,
         reason:
-          'Firebase Push registration was rejected. Verify FCM Registration API and Firebase Installations API are enabled for hostelify-ddc5a and VITE_FIREBASE_VAPID_KEY matches Firebase Console.',
+          'Phone alerts are temporarily unavailable right now. In-app notifications will still arrive.',
       };
     }
     return {
       ok: false,
-      reason: rawMsg,
+      reason: 'Could not turn on device alerts right now. In-app notifications still work as usual.',
     };
   }
 }

@@ -231,7 +231,10 @@ export function ReactionControl({
                 <button
                   key={option.type}
                   type="button"
-                  onClick={() => handleChooseReaction(option.type)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleChooseReaction(option.type);
+                  }}
                   onMouseEnter={() => setHoveredReaction(option.type)}
                   onFocus={() => setHoveredReaction(option.type)}
                   onKeyDown={(e) => {
