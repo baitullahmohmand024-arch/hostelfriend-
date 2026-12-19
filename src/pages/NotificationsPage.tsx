@@ -55,7 +55,9 @@ type FilterTab = 'all' | 'unread' | 'requests' | 'messages' | 'activity';
 function formatExactDateTime(ts: NotificationItem['createdAt']): string {
   if (!ts) return 'Just now';
   try {
-    return ts.toDate().toLocaleString(undefined, {
+    const date = typeof ts.toDate === 'function' ? ts.toDate() : null;
+    if (!date || Number.isNaN(date.getTime())) return '';
+    return date.toLocaleString(undefined, {
       month: 'short',
       day: 'numeric',
       hour: 'numeric',

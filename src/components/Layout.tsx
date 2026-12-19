@@ -93,7 +93,7 @@ export function Layout({
   useEffect(() => {
     void getNotificationPermissionState().then(setBrowserPerm);
     void getPushSupportState().then(setPushSupport);
-  }, [activeView, notificationPreferences?.pushEnabled]);
+  }, [notificationPreferences?.pushEnabled]);
 
   useModalBackHandler(accountMenuOpen, () => setAccountMenuOpen(false));
   useModalBackHandler(mobileSearchOpen, () => setMobileSearchOpen(false));

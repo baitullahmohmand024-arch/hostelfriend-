@@ -28,10 +28,10 @@ export function PostCardSkeleton() {
 export function MemberCardSkeleton() {
   return (
     <div className="glass-card rounded-2xl p-5 animate-pulse flex items-center gap-3.5">
-      <div className="w-12 h-12 rounded-full bg-hover-tint shrink-0" />
-      <div className="space-y-2 flex-1">
-        <div className="h-3.5 w-28 bg-hover-tint rounded" />
-        <div className="h-3 w-20 bg-hover-tint rounded" />
+      <div className="w-11 h-11 rounded-full bg-hover-tint shrink-0" />
+      <div className="space-y-2 flex-1 min-w-0">
+        <div className="h-3.5 w-32 bg-hover-tint rounded-md" />
+        <div className="h-2.5 w-20 bg-hover-tint rounded-md" />
       </div>
     </div>
   );
@@ -117,27 +117,30 @@ export function ExploreDiscoverySkeleton() {
           </div>
         ))}
       </div>
-
       <div className="columns-1 sm:columns-2 lg:columns-3 gap-4 space-y-4">
-        {['aspect-[4/5]', 'aspect-square', 'aspect-[4/3]', 'aspect-[4/5]', 'aspect-square', 'aspect-[4/3]'].map(
-          (aspect, idx) => (
-            <div
-              key={idx}
-              className="break-inside-avoid rounded-2xl glass-card overflow-hidden"
-            >
-              <div className={`${aspect} w-full bg-hover-tint`} />
-              <div className="p-3.5 space-y-2.5">
-                <div className="h-3 w-3/4 rounded bg-hover-tint" />
-                <div className="flex items-center justify-between pt-1">
-                  <div className="h-3 w-24 rounded bg-hover-tint" />
-                  <div className="h-3 w-16 rounded bg-hover-tint" />
-                </div>
+        {[
+          'aspect-[4/5]',
+          'aspect-square',
+          'aspect-[4/3]',
+          'aspect-[4/5]',
+          'aspect-square',
+          'aspect-[4/3]',
+        ].map((aspect, idx) => (
+          <div
+            key={idx}
+            className="break-inside-avoid rounded-2xl glass-card overflow-hidden"
+          >
+            <div className={`${aspect} w-full bg-hover-tint`} />
+            <div className="p-3.5 space-y-2.5">
+              <div className="h-3 w-3/4 rounded bg-hover-tint" />
+              <div className="flex items-center justify-between pt-1">
+                <div className="h-3 w-24 rounded bg-hover-tint" />
+                <div className="h-3 w-16 rounded bg-hover-tint" />
               </div>
             </div>
-          )
-        )}
+          </div>
+        ))}
       </div>
     </div>
   );
 }
-

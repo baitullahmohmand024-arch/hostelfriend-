@@ -262,9 +262,40 @@ export interface ChatMessage {
   senderId: string;
   recipientId: string;
   text: string;
+  messageType?: 'text' | 'voice';
+  audioUrl?: string;
+  audioDuration?: number;
+  replyToMessageId?: string;
+  replyToSenderId?: string;
+  replyToSenderName?: string;
+  replyToText?: string;
+  replyToType?: 'text' | 'voice';
   isRead: boolean;
   readAt?: Timestamp | null;
   createdAt: Timestamp | null;
+}
+
+export interface DailyAnalytics {
+  dateKey: string;
+  views: number;
+  visits: number;
+  uniqueVisitors: number;
+  postViews: number;
+  storyViews: number;
+  webViews: number;
+  androidViews: number;
+  pageFeed: number;
+  pageExplore: number;
+  pageTrends: number;
+  pageMoments: number;
+  pageMessages: number;
+  pageNotifications: number;
+  pageProfile: number;
+  pageCreate: number;
+  pageSettings: number;
+  pageAdmin: number;
+  pageLanding: number;
+  updatedAt: Timestamp | null;
 }
 
 export interface ModerationReport {

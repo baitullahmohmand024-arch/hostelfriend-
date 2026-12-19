@@ -95,6 +95,16 @@ function getAudioContext(): AudioContext | null {
   return sharedCtx;
 }
 
+export async function suspendSoundEngine(): Promise<void> {
+  try {
+    if (sharedCtx && sharedCtx.state === 'running') {
+      await sharedCtx.suspend();
+    }
+  } catch {
+    // Ignore suspend failures on browsers that manage AudioContext state internally
+  }
+}
+
 interface ToneSpec {
   freq: number;
   endFreq?: number;

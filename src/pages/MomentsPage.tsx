@@ -1290,49 +1290,63 @@ export function MomentsPage({
               ) : (
                 comments.map((c) => {
                   const canDelete = profile?.uid === c.authorId;
+                  const displayName = (c.authorName || '').trim();
+                  const showHandle =
+                    Boolean(displayName) &&
+                    displayName.toLowerCase() !== c.authorUsername.trim().toLowerCase();
                   return (
-                    <div key={c.id} className="flex items-start justify-between gap-2.5">
-                      <div className="flex items-start gap-2.5 min-w-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCommentsPost(null);
-                            onOpenProfile(c.authorId);
-                          }}
-                          className="shrink-0"
-                        >
-                          <Avatar src={c.authorAvatarUrl} name={c.authorName} size="xs" />
-                        </button>
-                        <div className="min-w-0">
-                          <p className="text-xs text-ink-2 leading-relaxed break-words">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setCommentsPost(null);
-                                onOpenProfile(c.authorId);
-                              }}
-                              className="font-semibold text-ink hover:text-accent mr-1.5"
-                            >
-                              @{c.authorUsername}
-                            </button>
+                    <div key={c.id} className="flex items-start gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCommentsPost(null);
+                          onOpenProfile(c.authorId);
+                        }}
+                        aria-label={`View ${displayName || c.authorUsername}'s profile`}
+                        className="mt-0.5 shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                      >
+                        <Avatar src={c.authorAvatarUrl} name={c.authorName} size="xs" />
+                      </button>
+                      <div className="flex-1 min-w-0">
+                        <div className="rounded-2xl rounded-tl-md bg-surface-hover/70 border border-hairline px-3.5 py-2.5">
+                          <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-hairline/60">
+                            <div className="flex items-baseline gap-1.5 min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCommentsPost(null);
+                                  onOpenProfile(c.authorId);
+                                }}
+                                className="text-[13px] font-display font-semibold text-ink hover:text-accent transition-colors truncate"
+                              >
+                                {showHandle ? displayName : `@${c.authorUsername}`}
+                              </button>
+                              {showHandle && (
+                                <span className="text-[11px] font-medium text-ink-muted/85 truncate">
+                                  @{c.authorUsername}
+                                </span>
+                              )}
+                            </div>
+                            {canDelete && (
+                              <button
+                                type="button"
+                                disabled={deletingCommentId === c.id}
+                                onClick={() => void handleDeleteComment(c)}
+                                aria-label="Delete comment"
+                                className="-mr-1 -my-0.5 p-1 rounded-lg text-ink-subtle hover:text-red-400 hover:bg-red-500/10 shrink-0 disabled:opacity-40 transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                          <p className="mt-1.5 text-[13px] text-ink-2 leading-relaxed break-words whitespace-pre-wrap">
                             {c.text}
                           </p>
-                          <span className="text-[11px] text-ink-subtle">
-                            {formatRelativeTime(c.createdAt)}
-                          </span>
                         </div>
+                        <span className="mt-1.5 px-1.5 block text-[11px] text-ink-subtle">
+                          {formatRelativeTime(c.createdAt)}
+                        </span>
                       </div>
-                      {canDelete && (
-                        <button
-                          type="button"
-                          disabled={deletingCommentId === c.id}
-                          onClick={() => void handleDeleteComment(c)}
-                          aria-label="Delete comment"
-                          className="p-1.5 rounded-lg text-ink-subtle hover:text-red-400 hover:bg-red-500/10 shrink-0 disabled:opacity-40"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
                     </div>
                   );
                 })

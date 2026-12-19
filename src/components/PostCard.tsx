@@ -55,7 +55,7 @@ interface PostCardProps {
   highlightCommentId?: string;
 }
 
-export function PostCard({
+export const PostCard = React.memo(function PostCard({
   post,
   currentUser,
   isAdmin = false,
@@ -642,7 +642,7 @@ export function PostCard({
               ) : comments.length === 0 ? (
                 <p className="text-xs text-ink-muted">No comments yet. Start the conversation.</p>
               ) : (
-                <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
+                <div className="space-y-3 max-h-72 overflow-y-auto pr-1">
                   {comments.map((comment) => {
                     const canRemoveComment = Boolean(
                       currentUser &&
@@ -652,60 +652,92 @@ export function PostCard({
                     );
                     const isHighlighted = highlightCommentId === comment.id;
                     const isReply = Boolean(comment.parentCommentId);
+                    const displayName = (comment.authorName || '').trim();
+                    const showHandle =
+                      Boolean(displayName) &&
+                      displayName.toLowerCase() !== comment.authorUsername.trim().toLowerCase();
                     return (
                       <div
                         key={comment.id}
-                        className={`flex items-start justify-between gap-3 rounded-xl px-2.5 py-2 transition-colors ${
-                          isReply ? 'ml-6 bg-hover-tint/50' : ''
-                        } ${isHighlighted ? 'bg-accent/12 ring-1 ring-accent/45' : ''}`}
+                        className={`flex items-start gap-2.5 ${
+                          isReply ? 'ml-7 pl-3 border-l-2 border-accent/25' : ''
+                        }`}
                       >
-                        <div className="flex items-start gap-2.5 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => onOpenProfile(comment.authorId)}
+                          aria-label={`View ${displayName || comment.authorUsername}'s profile`}
+                          className="mt-0.5 shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                        >
                           <Avatar
                             src={comment.authorAvatarUrl}
                             name={comment.authorName}
                             size="xs"
                           />
-                          <div className="min-w-0">
-                            <p className="text-xs text-ink leading-relaxed break-words">
-                              <button
-                                type="button"
-                                onClick={() => onOpenProfile(comment.authorId)}
-                                className="font-semibold hover:text-accent mr-1.5"
-                              >
-                                @{comment.authorUsername}
-                              </button>
-                              {comment.replyToUsername && (
-                                <span className="text-accent/90 mr-1.5 font-medium">
-                                  @{comment.replyToUsername}
-                                </span>
-                              )}
-                              {comment.text}
-                            </p>
-                            <div className="mt-0.5 flex items-center gap-3 text-[11px] text-ink-muted">
-                              <span>{formatRelativeTime(comment.createdAt)}</span>
-                              {currentUser && (
+                        </button>
+                        <div className="flex-1 min-w-0">
+                          <div
+                            className={`rounded-2xl rounded-tl-md px-3.5 py-2.5 border transition-colors ${
+                              isHighlighted
+                                ? 'bg-accent/12 border-accent/45 ring-1 ring-accent/30'
+                                : isReply
+                                ? 'bg-hover-tint border-hairline/80'
+                                : 'bg-surface-hover/70 border-hairline'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-hairline/60">
+                              <div className="flex items-baseline gap-1.5 min-w-0">
                                 <button
                                   type="button"
-                                  onClick={() => handleStartReply(comment)}
-                                  className="inline-flex items-center gap-1 hover:text-accent font-medium transition-colors"
+                                  onClick={() => onOpenProfile(comment.authorId)}
+                                  className="text-[13px] font-display font-semibold text-ink hover:text-accent transition-colors truncate"
                                 >
-                                  <CornerDownRight className="w-3 h-3" />
-                                  <span>Reply</span>
+                                  {showHandle ? displayName : `@${comment.authorUsername}`}
+                                </button>
+                                {showHandle && (
+                                  <span className="text-[11px] font-medium text-ink-muted/85 truncate">
+                                    @{comment.authorUsername}
+                                  </span>
+                                )}
+                              </div>
+                              {canRemoveComment && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteComment(comment)}
+                                  aria-label="Delete comment"
+                                  className="-mr-1 -my-0.5 p-1 text-ink-muted/75 hover:text-rose-400 hover:bg-rose-500/10 rounded-lg transition-colors shrink-0"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
                                 </button>
                               )}
                             </div>
+                            {comment.replyToUsername && (
+                              <p className="mt-1.5 text-[11px] font-medium text-accent/90">
+                                Replying to @{comment.replyToUsername}
+                              </p>
+                            )}
+                            <p
+                              className={`${
+                                comment.replyToUsername ? 'mt-0.5' : 'mt-1.5'
+                              } text-[13px] text-ink-2 leading-relaxed break-words whitespace-pre-wrap`}
+                            >
+                              {comment.text}
+                            </p>
+                          </div>
+                          <div className="mt-1.5 px-1.5 flex items-center gap-3.5 text-[11px] text-ink-muted">
+                            <span>{formatRelativeTime(comment.createdAt)}</span>
+                            {currentUser && (
+                              <button
+                                type="button"
+                                onClick={() => handleStartReply(comment)}
+                                className="inline-flex items-center gap-1 hover:text-accent font-medium transition-colors"
+                              >
+                                <CornerDownRight className="w-3 h-3" />
+                                <span>Reply</span>
+                              </button>
+                            )}
                           </div>
                         </div>
-                        {canRemoveComment && (
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteComment(comment)}
-                            aria-label="Delete comment"
-                            className="min-w-[34px] min-h-[34px] flex items-center justify-center text-ink-muted hover:text-rose-400 rounded-lg transition-colors shrink-0"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
                       </div>
                     );
                   })}
@@ -1067,7 +1099,7 @@ export function PostCard({
             ) : comments.length === 0 ? (
               <p className="text-xs text-ink-subtle">No comments yet. Start the conversation.</p>
             ) : (
-              <div className="space-y-3 max-h-64 overflow-y-auto pr-1">
+              <div className="space-y-3 max-h-72 overflow-y-auto pr-1">
                 {comments.map((comment) => {
                   const canRemoveComment = Boolean(
                     currentUser &&
@@ -1077,60 +1109,92 @@ export function PostCard({
                   );
                   const isHighlighted = highlightCommentId === comment.id;
                   const isReply = Boolean(comment.parentCommentId);
+                  const displayName = (comment.authorName || '').trim();
+                  const showHandle =
+                    Boolean(displayName) &&
+                    displayName.toLowerCase() !== comment.authorUsername.trim().toLowerCase();
                   return (
                     <div
                       key={comment.id}
-                      className={`flex items-start justify-between gap-3 rounded-xl px-2 py-1.5 transition-colors ${
-                        isReply ? 'ml-5 border-l-2 border-accent-strong/25 pl-3' : ''
-                      } ${isHighlighted ? 'bg-accent-strong/12 ring-1 ring-accent-strong/45' : ''}`}
+                      className={`flex items-start gap-2.5 ${
+                        isReply ? 'ml-7 pl-3 border-l-2 border-accent-strong/25' : ''
+                      }`}
                     >
-                      <div className="flex items-start gap-2.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onOpenProfile(comment.authorId)}
+                        aria-label={`View ${displayName || comment.authorUsername}'s profile`}
+                        className="mt-0.5 shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-strong"
+                      >
                         <Avatar
                           src={comment.authorAvatarUrl}
                           name={comment.authorName}
                           size="xs"
                         />
-                        <div className="min-w-0">
-                          <p className="text-xs text-ink-2 leading-relaxed break-words">
-                            <button
-                              type="button"
-                              onClick={() => onOpenProfile(comment.authorId)}
-                              className="font-semibold hover:text-accent-strong mr-1.5"
-                            >
-                              @{comment.authorUsername}
-                            </button>
-                            {comment.replyToUsername && (
-                              <span className="text-accent-strong/90 mr-1.5 font-medium">
-                                @{comment.replyToUsername}
-                              </span>
-                            )}
-                            {comment.text}
-                          </p>
-                          <div className="mt-0.5 flex items-center gap-3 text-[11px] text-ink-subtle">
-                            <span>{formatRelativeTime(comment.createdAt)}</span>
-                            {currentUser && (
+                      </button>
+                      <div className="flex-1 min-w-0">
+                        <div
+                          className={`rounded-2xl rounded-tl-md px-3.5 py-2.5 border transition-colors ${
+                            isHighlighted
+                              ? 'bg-accent-strong/12 border-accent-strong/45 ring-1 ring-accent-strong/30'
+                              : isReply
+                              ? 'bg-hover-tint border-hairline/80'
+                              : 'bg-surface-hover/70 border-hairline'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-hairline/60">
+                            <div className="flex items-baseline gap-1.5 min-w-0">
                               <button
                                 type="button"
-                                onClick={() => handleStartReply(comment)}
-                                className="inline-flex items-center gap-1 hover:text-accent-strong font-medium transition-colors"
+                                onClick={() => onOpenProfile(comment.authorId)}
+                                className="text-[13px] font-display font-semibold text-ink hover:text-accent-strong transition-colors truncate"
                               >
-                                <CornerDownRight className="w-3 h-3" />
-                                <span>Reply</span>
+                                {showHandle ? displayName : `@${comment.authorUsername}`}
+                              </button>
+                              {showHandle && (
+                                <span className="text-[11px] font-medium text-ink-muted/85 truncate">
+                                  @{comment.authorUsername}
+                                </span>
+                              )}
+                            </div>
+                            {canRemoveComment && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteComment(comment)}
+                                aria-label="Delete comment"
+                                className="-mr-1 -my-0.5 p-1 text-ink-subtle hover:text-rose-400 hover:bg-rose-500/10 rounded-lg transition-colors shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             )}
                           </div>
+                          {comment.replyToUsername && (
+                            <p className="mt-1.5 text-[11px] font-medium text-accent-strong/90">
+                              Replying to @{comment.replyToUsername}
+                            </p>
+                          )}
+                          <p
+                            className={`${
+                              comment.replyToUsername ? 'mt-0.5' : 'mt-1.5'
+                            } text-[13px] text-ink-2 leading-relaxed break-words whitespace-pre-wrap`}
+                          >
+                            {comment.text}
+                          </p>
+                        </div>
+                        <div className="mt-1.5 px-1.5 flex items-center gap-3.5 text-[11px] text-ink-subtle">
+                          <span>{formatRelativeTime(comment.createdAt)}</span>
+                          {currentUser && (
+                            <button
+                              type="button"
+                              onClick={() => handleStartReply(comment)}
+                              className="inline-flex items-center gap-1 hover:text-accent-strong font-medium transition-colors"
+                            >
+                              <CornerDownRight className="w-3 h-3" />
+                              <span>Reply</span>
+                            </button>
+                          )}
                         </div>
                       </div>
-                      {canRemoveComment && (
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteComment(comment)}
-                          aria-label="Delete comment"
-                          className="text-ink-subtle hover:text-rose-400 p-1 rounded transition-colors shrink-0"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
                     </div>
                   );
                 })}
@@ -1220,4 +1284,4 @@ export function PostCard({
       />
     </article>
   );
-}
+});

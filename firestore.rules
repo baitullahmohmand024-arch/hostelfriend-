@@ -493,7 +493,9 @@ service cloud.firestore {
       ])
       && data.keys().hasOnly([
         'id', 'conversationId', 'participantIds', 'senderId',
-        'recipientId', 'text', 'isRead', 'readAt', 'createdAt'
+        'recipientId', 'text', 'messageType', 'audioUrl', 'audioDuration',
+        'replyToMessageId', 'replyToSenderId', 'replyToSenderName', 'replyToText', 'replyToType',
+        'isRead', 'readAt', 'createdAt'
       ])
       && isValidId(data.id)
       && isValidId(data.conversationId)
@@ -505,9 +507,64 @@ service cloud.firestore {
       && data.recipientId in data.participantIds
       && data.senderId != data.recipientId
       && data.text is string && data.text.size() >= 1 && data.text.size() <= 1000
+      && (!('messageType' in data) || data.messageType in ['text', 'voice'])
+      && (
+        !('audioUrl' in data) || (
+          data.audioUrl is string && data.audioUrl.size() >= 12 && data.audioUrl.size() <= 600000 && (
+            (data.audioUrl.size() >= 12 && data.audioUrl[0:8] == 'https://') ||
+            (data.audioUrl.size() >= 13 && data.audioUrl.size() <= 260 && data.audioUrl[0:11] == '/api/media/' && data.audioUrl.matches('^/api/media/[a-zA-Z0-9._\\-]+$')) ||
+            (data.audioUrl.size() >= 48 && data.audioUrl[0:48].matches('^data:audio/(webm|ogg|mp4|mpeg|aac|wav|x-m4a|3gpp);base64,.*'))
+          )
+        )
+      )
+      && (!('audioDuration' in data) || (data.audioDuration is number && data.audioDuration >= 0 && data.audioDuration <= 180))
+      && (!('replyToMessageId' in data) || isValidId(data.replyToMessageId))
+      && (!('replyToSenderId' in data) || isValidId(data.replyToSenderId))
+      && (!('replyToSenderName' in data) || (data.replyToSenderName is string && data.replyToSenderName.size() <= 64))
+      && (!('replyToText' in data) || (data.replyToText is string && data.replyToText.size() <= 200))
+      && (!('replyToType' in data) || data.replyToType in ['text', 'voice'])
       && data.isRead is bool
       && (!('readAt' in data) || data.readAt is timestamp)
       && data.createdAt is timestamp;
+    }
+
+    function isAnalyticsDelta(next, prev) {
+      return next is int && prev is int && next >= prev && next <= prev + 1;
+    }
+
+    function isValidDailyAnalytics(data) {
+      return data.keys().hasAll([
+        'dateKey', 'views', 'visits', 'uniqueVisitors', 'postViews', 'storyViews',
+        'webViews', 'androidViews', 'pageFeed', 'pageExplore', 'pageTrends',
+        'pageMoments', 'pageMessages', 'pageNotifications', 'pageProfile',
+        'pageCreate', 'pageSettings', 'pageAdmin', 'pageLanding', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'dateKey', 'views', 'visits', 'uniqueVisitors', 'postViews', 'storyViews',
+        'webViews', 'androidViews', 'pageFeed', 'pageExplore', 'pageTrends',
+        'pageMoments', 'pageMessages', 'pageNotifications', 'pageProfile',
+        'pageCreate', 'pageSettings', 'pageAdmin', 'pageLanding', 'updatedAt'
+      ])
+      && data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^20[0-9]{2}-[01][0-9]-[0-3][0-9]$')
+      && data.views is int && data.views >= 0
+      && data.visits is int && data.visits >= 0
+      && data.uniqueVisitors is int && data.uniqueVisitors >= 0
+      && data.postViews is int && data.postViews >= 0
+      && data.storyViews is int && data.storyViews >= 0
+      && data.webViews is int && data.webViews >= 0
+      && data.androidViews is int && data.androidViews >= 0
+      && data.pageFeed is int && data.pageFeed >= 0
+      && data.pageExplore is int && data.pageExplore >= 0
+      && data.pageTrends is int && data.pageTrends >= 0
+      && data.pageMoments is int && data.pageMoments >= 0
+      && data.pageMessages is int && data.pageMessages >= 0
+      && data.pageNotifications is int && data.pageNotifications >= 0
+      && data.pageProfile is int && data.pageProfile >= 0
+      && data.pageCreate is int && data.pageCreate >= 0
+      && data.pageSettings is int && data.pageSettings >= 0
+      && data.pageAdmin is int && data.pageAdmin >= 0
+      && data.pageLanding is int && data.pageLanding >= 0
+      && data.updatedAt is timestamp;
     }
 
     function isValidReport(data) {
@@ -710,7 +767,7 @@ service cloud.firestore {
 
     // Posts (/posts/{postId})
     match /posts/{postId} {
-      allow get: if isValidId(postId) && (resource == null || existing().visibility == 'public');
+      allow get: if isValidId(postId) && (resource == null || existing().visibility == 'public' || isAdmin());
       allow list: if (request.query.limit is int && request.query.limit <= 100) || isAdmin();
 
       allow create: if isNotSuspended()
@@ -820,16 +877,17 @@ service cloud.firestore {
                     && (
                       (
                         (
-                          (!('likesCount' in existing()) && incoming().likesCount == 1) ||
-                          (('likesCount' in existing()) && incoming().likesCount == existing().likesCount + 1)
+                          ((!('likesCount' in existing()) || !(existing().likesCount is int) || existing().likesCount < 0) && incoming().likesCount == 1) ||
+                          (('likesCount' in existing()) && existing().likesCount is int && existing().likesCount >= 0 && incoming().likesCount == existing().likesCount + 1)
                         )
                         && !exists(/databases/$(database)/documents/storyLikes/$(storyId + '_' + request.auth.uid))
                         && existsAfter(/databases/$(database)/documents/storyLikes/$(storyId + '_' + request.auth.uid))
                       ) ||
                       (
-                        ('likesCount' in existing())
-                        && existing().likesCount >= 1
-                        && incoming().likesCount == existing().likesCount - 1
+                        (
+                          (('likesCount' in existing()) && existing().likesCount is int && existing().likesCount >= 1 && incoming().likesCount == existing().likesCount - 1) ||
+                          ((!('likesCount' in existing()) || !(existing().likesCount is int) || existing().likesCount <= 0) && incoming().likesCount == 0)
+                        )
                         && exists(/databases/$(database)/documents/storyLikes/$(storyId + '_' + request.auth.uid))
                         && !existsAfter(/databases/$(database)/documents/storyLikes/$(storyId + '_' + request.auth.uid))
                       )
@@ -858,11 +916,17 @@ service cloud.firestore {
                     && incoming().storyAuthorId == get(/databases/$(database)/documents/stories/$(incoming().storyId)).data.authorId
                     && (
                       (
-                        !('likesCount' in get(/databases/$(database)/documents/stories/$(incoming().storyId)).data)
+                        (
+                          !('likesCount' in get(/databases/$(database)/documents/stories/$(incoming().storyId)).data)
+                          || !(get(/databases/$(database)/documents/stories/$(incoming().storyId)).data.likesCount is int)
+                          || get(/databases/$(database)/documents/stories/$(incoming().storyId)).data.likesCount < 0
+                        )
                         && getAfter(/databases/$(database)/documents/stories/$(incoming().storyId)).data.likesCount == 1
                       ) ||
                       (
                         ('likesCount' in get(/databases/$(database)/documents/stories/$(incoming().storyId)).data)
+                        && get(/databases/$(database)/documents/stories/$(incoming().storyId)).data.likesCount is int
+                        && get(/databases/$(database)/documents/stories/$(incoming().storyId)).data.likesCount >= 0
                         && getAfter(/databases/$(database)/documents/stories/$(incoming().storyId)).data.likesCount
                            == get(/databases/$(database)/documents/stories/$(incoming().storyId)).data.likesCount + 1
                       )
@@ -873,9 +937,22 @@ service cloud.firestore {
                     && isValidId(storyLikeId)
                     && existing().userId == request.auth.uid
                     && exists(/databases/$(database)/documents/stories/$(existing().storyId))
-                    && ('likesCount' in get(/databases/$(database)/documents/stories/$(existing().storyId)).data)
-                    && getAfter(/databases/$(database)/documents/stories/$(existing().storyId)).data.likesCount
-                       == get(/databases/$(database)/documents/stories/$(existing().storyId)).data.likesCount - 1;
+                    && (
+                      (
+                        ('likesCount' in get(/databases/$(database)/documents/stories/$(existing().storyId)).data)
+                        && get(/databases/$(database)/documents/stories/$(existing().storyId)).data.likesCount is int
+                        && get(/databases/$(database)/documents/stories/$(existing().storyId)).data.likesCount >= 1
+                        && getAfter(/databases/$(database)/documents/stories/$(existing().storyId)).data.likesCount
+                           == get(/databases/$(database)/documents/stories/$(existing().storyId)).data.likesCount - 1
+                      ) || (
+                        (
+                          !('likesCount' in get(/databases/$(database)/documents/stories/$(existing().storyId)).data)
+                          || !(get(/databases/$(database)/documents/stories/$(existing().storyId)).data.likesCount is int)
+                          || get(/databases/$(database)/documents/stories/$(existing().storyId)).data.likesCount <= 0
+                        )
+                        && getAfter(/databases/$(database)/documents/stories/$(existing().storyId)).data.likesCount == 0
+                      )
+                    );
     }
 
     // Polls (/polls/{pollId})
@@ -949,7 +1026,7 @@ service cloud.firestore {
 
     // Comments (/comments/{commentId})
     match /comments/{commentId} {
-      allow get: if isValidId(commentId) && (resource == null || existing().isPublic == true);
+      allow get: if isValidId(commentId) && (resource == null || existing().isPublic == true || isAdmin());
       allow list: if (request.query.limit is int && request.query.limit <= 100) || isAdmin();
 
       allow create: if isNotSuspended()
@@ -1329,6 +1406,65 @@ service cloud.firestore {
     match /admins/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
       allow write: if false;
+    }
+
+    // Daily Aggregated Analytics (/analyticsDaily/{dateKey}) - Admin read, +1 atomic increment by verified users
+    match /analyticsDaily/{dateKey} {
+      allow get: if isAdmin() && isValidId(dateKey);
+      allow list: if isAdmin();
+      allow create: if isVerified()
+                    && isValidId(dateKey)
+                    && isValidDailyAnalytics(incoming())
+                    && incoming().dateKey == dateKey
+                    && incoming().views <= 1
+                    && incoming().visits <= 1
+                    && incoming().uniqueVisitors <= 1
+                    && incoming().postViews <= 1
+                    && incoming().storyViews <= 1
+                    && incoming().webViews <= 1
+                    && incoming().androidViews <= 1
+                    && incoming().pageFeed <= 1
+                    && incoming().pageExplore <= 1
+                    && incoming().pageTrends <= 1
+                    && incoming().pageMoments <= 1
+                    && incoming().pageMessages <= 1
+                    && incoming().pageNotifications <= 1
+                    && incoming().pageProfile <= 1
+                    && incoming().pageCreate <= 1
+                    && incoming().pageSettings <= 1
+                    && incoming().pageAdmin <= 1
+                    && incoming().pageLanding <= 1
+                    && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+                    && isValidId(dateKey)
+                    && isValidDailyAnalytics(incoming())
+                    && incoming().dateKey == existing().dateKey
+                    && incoming().updatedAt == request.time
+                    && incoming().diff(existing()).affectedKeys().hasOnly([
+                      'views', 'visits', 'uniqueVisitors', 'postViews', 'storyViews',
+                      'webViews', 'androidViews', 'pageFeed', 'pageExplore', 'pageTrends',
+                      'pageMoments', 'pageMessages', 'pageNotifications', 'pageProfile',
+                      'pageCreate', 'pageSettings', 'pageAdmin', 'pageLanding', 'updatedAt'
+                    ])
+                    && isAnalyticsDelta(incoming().views, existing().views)
+                    && isAnalyticsDelta(incoming().visits, existing().visits)
+                    && isAnalyticsDelta(incoming().uniqueVisitors, existing().uniqueVisitors)
+                    && isAnalyticsDelta(incoming().postViews, existing().postViews)
+                    && isAnalyticsDelta(incoming().storyViews, existing().storyViews)
+                    && isAnalyticsDelta(incoming().webViews, existing().webViews)
+                    && isAnalyticsDelta(incoming().androidViews, existing().androidViews)
+                    && isAnalyticsDelta(incoming().pageFeed, existing().pageFeed)
+                    && isAnalyticsDelta(incoming().pageExplore, existing().pageExplore)
+                    && isAnalyticsDelta(incoming().pageTrends, existing().pageTrends)
+                    && isAnalyticsDelta(incoming().pageMoments, existing().pageMoments)
+                    && isAnalyticsDelta(incoming().pageMessages, existing().pageMessages)
+                    && isAnalyticsDelta(incoming().pageNotifications, existing().pageNotifications)
+                    && isAnalyticsDelta(incoming().pageProfile, existing().pageProfile)
+                    && isAnalyticsDelta(incoming().pageCreate, existing().pageCreate)
+                    && isAnalyticsDelta(incoming().pageSettings, existing().pageSettings)
+                    && isAnalyticsDelta(incoming().pageAdmin, existing().pageAdmin)
+                    && isAnalyticsDelta(incoming().pageLanding, existing().pageLanding);
+      allow delete: if isAdmin() && isValidId(dateKey);
     }
   }
 }

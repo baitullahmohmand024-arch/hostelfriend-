@@ -1,13 +1,28 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Check, Megaphone, Send, Shield, Sliders, Trash2, UserX, X } from 'lucide-react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  ExternalLink,
+  ImageOff,
+  Megaphone,
+  Send,
+  Shield,
+  Sliders,
+  Trash2,
+  UserX,
+  Video,
+  X,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ModerationReport, UserProfile } from '../types';
 import {
+  adminDeletePollById,
   adminDeletePostById,
   adminToggleUserSuspension,
   fetchAdminActivityOverview,
   fetchAllReports,
+  fetchReportTargets,
+  ReportTargetBundle,
   savePlatformSettings,
   updateReportStatus,
 } from '../services/socialService';
@@ -16,15 +31,60 @@ import {
   APP_NOTIFICATION_SENDER_NAME,
   sendAdminAnnouncement,
 } from '../services/notificationService';
+import { formatUserFriendlyError } from '../lib/firestoreError';
 import { Avatar } from '../components/Avatar';
-import { formatRelativeTime } from '../utils/formatters';
+import { formatCount, formatRelativeTime } from '../utils/formatters';
 
-export function AdminPage() {
-  const { profile, isAdmin, platformSettings, refreshPlatformSettings } = useAuth();
+const AdminAnalyticsPanel = lazy(() =>
+  import('../components/AdminAnalyticsPanel').then((m) => ({ default: m.AdminAnalyticsPanel }))
+);
+
+interface AdminPageProps {
+  onOpenPost?: (postId: string, commentId?: string) => void;
+  onOpenProfile?: (userId: string) => void;
+}
+
+type AdminTab = 'analytics' | 'reports' | 'members' | 'announcements' | 'settings';
+type ReportFilter = 'all' | 'open' | 'resolved' | 'dismissed';
+
+const EMPTY_TARGETS: ReportTargetBundle = {
+  posts: {},
+  polls: {},
+  comments: {},
+  users: {},
+};
+
+function ReportMediaThumb({ src, alt }: { src: string; alt: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return (
+      <div className="w-20 h-20 rounded-xl bg-surface-2 border border-hairline flex items-center justify-center text-ink-subtle shrink-0">
+        <ImageOff className="w-5 h-5" />
+      </div>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt={alt}
+      loading="lazy"
+      decoding="async"
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+      className="w-20 h-20 rounded-xl object-cover border border-hairline bg-surface-2 shrink-0"
+    />
+  );
+}
+
+export function AdminPage({ onOpenPost, onOpenProfile }: AdminPageProps) {
+  const { firebaseUser, profile, isAdmin, platformSettings, refreshPlatformSettings } = useAuth();
   const { showToast } = useToast();
 
-  const [tab, setTab] = useState<'reports' | 'members' | 'announcements' | 'settings'>('reports');
+  const [tab, setTab] = useState<AdminTab>('analytics');
+  const [reportFilter, setReportFilter] = useState<ReportFilter>('all');
   const [reports, setReports] = useState<ModerationReport[]>([]);
+  const [reportTargets, setReportTargets] = useState<ReportTargetBundle>(EMPTY_TARGETS);
+  const [targetsLoading, setTargetsLoading] = useState(false);
   const [members, setMembers] = useState<UserProfile[]>([]);
   const [postsSampled, setPostsSampled] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -47,22 +107,50 @@ export function AdminPage() {
     if (!isAdmin) return;
     setLoading(true);
     try {
-      const [reportList, overview] = await Promise.all([
+      const [reportsRes, overviewRes] = await Promise.allSettled([
         fetchAllReports(),
-        fetchAdminActivityOverview(),
+        fetchAdminActivityOverview({ skipReports: true }),
       ]);
-      setReports(reportList);
-      setMembers(overview.users);
-      setPostsSampled(overview.totalPostsSampled);
-    } catch {
-      showToast({ type: 'error', title: 'Could not load moderation console' });
+
+      if (overviewRes.status === 'fulfilled') {
+        setMembers(overviewRes.value.users);
+        setPostsSampled(overviewRes.value.totalPostsSampled);
+      }
+
+      if (reportsRes.status === 'fulfilled') {
+        const reportList = reportsRes.value;
+        setReports(reportList);
+        if (reportList.length > 0) {
+          setTargetsLoading(true);
+          fetchReportTargets(reportList)
+            .then((bundle) => setReportTargets(bundle))
+            .catch(() => setReportTargets(EMPTY_TARGETS))
+            .finally(() => setTargetsLoading(false));
+        } else {
+          setReportTargets(EMPTY_TARGETS);
+        }
+      } else {
+        showToast({
+          type: 'error',
+          title: 'Could not load reports',
+          description: formatUserFriendlyError(reportsRes.reason, 'Please try again.'),
+        });
+      }
+
+      if (reportsRes.status === 'rejected' && overviewRes.status === 'rejected') {
+        showToast({
+          type: 'error',
+          title: 'Could not load moderation console',
+          description: formatUserFriendlyError(overviewRes.reason, 'Please try again.'),
+        });
+      }
     } finally {
       setLoading(false);
     }
   }, [isAdmin, showToast]);
 
   useEffect(() => {
-    loadAdminData();
+    void loadAdminData();
   }, [loadAdminData]);
 
   useEffect(() => {
@@ -71,6 +159,16 @@ export function AdminPage() {
     setMaintenanceNotice(platformSettings.maintenanceNotice);
     setHashtagsCsv(platformSettings.featuredHashtags.join(', '));
   }, [platformSettings]);
+
+  const openReportsCount = useMemo(
+    () => reports.filter((r) => r.status === 'open').length,
+    [reports]
+  );
+
+  const filteredReports = useMemo(() => {
+    if (reportFilter === 'all') return reports;
+    return reports.filter((r) => r.status === reportFilter);
+  }, [reports, reportFilter]);
 
   if (!isAdmin) {
     return (
@@ -84,11 +182,26 @@ export function AdminPage() {
     );
   }
 
+  const adminEmail = firebaseUser?.email || 'baitullahmohmand024@gmail.com';
+
   const handleResolveReport = async (report: ModerationReport, removeTargetPost: boolean) => {
     if (!profile) return;
     try {
       if (removeTargetPost && report.targetType === 'post') {
-        await adminDeletePostById(report.targetId);
+        const hasPoll = !reportTargets.posts[report.targetId] && Boolean(reportTargets.polls[report.targetId]);
+        if (hasPoll) {
+          await adminDeletePollById(report.targetId);
+          setReportTargets((prev) => ({
+            ...prev,
+            polls: { ...prev.polls, [report.targetId]: null },
+          }));
+        } else {
+          await adminDeletePostById(report.targetId);
+          setReportTargets((prev) => ({
+            ...prev,
+            posts: { ...prev.posts, [report.targetId]: null },
+          }));
+        }
       }
       await updateReportStatus(report.id, 'resolved', profile.uid);
       setReports((prev) =>
@@ -98,10 +211,14 @@ export function AdminPage() {
       );
       showToast({
         type: 'success',
-        title: removeTargetPost ? 'Post removed & report resolved' : 'Report marked resolved',
+        title: removeTargetPost ? 'Content removed & report resolved' : 'Report marked resolved',
       });
-    } catch {
-      showToast({ type: 'error', title: 'Action failed' });
+    } catch (err) {
+      showToast({
+        type: 'error',
+        title: 'Action failed',
+        description: formatUserFriendlyError(err, 'Please try again.'),
+      });
     }
   };
 
@@ -115,8 +232,12 @@ export function AdminPage() {
         )
       );
       showToast({ type: 'info', title: 'Report dismissed' });
-    } catch {
-      showToast({ type: 'error', title: 'Could not dismiss report' });
+    } catch (err) {
+      showToast({
+        type: 'error',
+        title: 'Could not dismiss report',
+        description: formatUserFriendlyError(err, 'Please try again.'),
+      });
     }
   };
 
@@ -188,48 +309,29 @@ export function AdminPage() {
     }
   };
 
-  const openReportsCount = reports.filter((r) => r.status === 'open').length;
-
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-ink-2">
-            Administration & Safety
+            Admin Console
           </h1>
           <p className="text-xs text-ink-muted mt-0.5">
-            Moderate reports, manage member access, and configure platform controls
-          </p>
-        </div>
-      </div>
-
-      {/* Summary Row */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-surface-2 border border-hairline rounded-2xl p-5">
-          <p className="text-xs text-ink-muted">Open Reports</p>
-          <p className="mt-1 font-mono text-2xl font-bold text-accent-strong tabular-nums">
-            {openReportsCount}
-          </p>
-        </div>
-        <div className="bg-surface-2 border border-hairline rounded-2xl p-5">
-          <p className="text-xs text-ink-muted">Active Members Sampled</p>
-          <p className="mt-1 font-mono text-2xl font-bold text-ink-2 tabular-nums">
-            {members.length}
-          </p>
-        </div>
-        <div className="bg-surface-2 border border-hairline rounded-2xl p-5">
-          <p className="text-xs text-ink-muted">Recent Posts Indexed</p>
-          <p className="mt-1 font-mono text-2xl font-bold text-ink-2 tabular-nums">
-            {postsSampled}
+            Analytics, moderation reports, member access, and platform controls ·{' '}
+            <span className="text-ink-subtle">{adminEmail}</span>
           </p>
         </div>
       </div>
 
       {/* Tabs */}
-      <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-surface-2 rounded-xl border border-hairline">
+      <div className="flex items-center gap-1 p-1 bg-surface-2 rounded-xl border border-hairline overflow-x-auto no-scrollbar">
         {(
           [
-            { id: 'reports', label: 'Reported Content' },
+            { id: 'analytics', label: 'Analytics' },
+            {
+              id: 'reports',
+              label: openReportsCount > 0 ? `Reported Content (${openReportsCount})` : 'Reported Content',
+            },
             { id: 'members', label: 'Member Activity' },
             { id: 'announcements', label: 'Announcements' },
             { id: 'settings', label: 'Platform Settings' },
@@ -239,7 +341,7 @@ export function AdminPage() {
             key={item.id}
             type="button"
             onClick={() => setTab(item.id)}
-            className={`px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+            className={`px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               tab === item.id
                 ? 'bg-accent-strong text-accent-fg'
                 : 'text-ink-muted hover:text-ink-2'
@@ -250,68 +352,363 @@ export function AdminPage() {
         ))}
       </div>
 
-      {loading ? (
+      {/* Summary Row for non-analytics management tabs */}
+      {tab !== 'analytics' && (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="bg-surface-2 border border-hairline rounded-2xl p-5">
+            <p className="text-xs text-ink-muted">Open Reports</p>
+            <p className="mt-1 font-mono text-2xl font-bold text-accent-strong tabular-nums">
+              {openReportsCount}
+            </p>
+          </div>
+          <div className="bg-surface-2 border border-hairline rounded-2xl p-5">
+            <p className="text-xs text-ink-muted">Active Members Sampled</p>
+            <p className="mt-1 font-mono text-2xl font-bold text-ink-2 tabular-nums">
+              {members.length}
+            </p>
+          </div>
+          <div className="bg-surface-2 border border-hairline rounded-2xl p-5">
+            <p className="text-xs text-ink-muted">Recent Posts Indexed</p>
+            <p className="mt-1 font-mono text-2xl font-bold text-ink-2 tabular-nums">
+              {postsSampled}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {tab === 'analytics' ? (
+        <Suspense
+          fallback={<div className="min-h-[320px] rounded-2xl bg-surface-2 border border-hairline" />}
+        >
+          <AdminAnalyticsPanel
+            adminEmail={adminEmail}
+            onOpenPost={(postId) => onOpenPost?.(postId)}
+          />
+        </Suspense>
+      ) : loading ? (
         <div className="h-48 rounded-2xl bg-surface-2 border border-hairline animate-pulse" />
       ) : tab === 'reports' ? (
-        <div className="space-y-3">
-          {reports.length === 0 ? (
+        <div className="space-y-4">
+          {/* Report status filter */}
+          <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-surface-2 border border-hairline overflow-x-auto max-w-full">
+            {(
+              [
+                { id: 'all', label: `All (${reports.length})` },
+                { id: 'open', label: `Open (${openReportsCount})` },
+                {
+                  id: 'resolved',
+                  label: `Resolved (${reports.filter((r) => r.status === 'resolved').length})`,
+                },
+                {
+                  id: 'dismissed',
+                  label: `Dismissed (${reports.filter((r) => r.status === 'dismissed').length})`,
+                },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setReportFilter(f.id)}
+                className={`px-3 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  reportFilter === f.id
+                    ? 'bg-canvas-alt text-ink-2 border border-hairline'
+                    : 'text-ink-muted hover:text-ink-2'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+
+          {filteredReports.length === 0 ? (
             <div className="bg-surface-2 border border-hairline rounded-2xl p-10 text-center">
-              <p className="text-sm text-ink-muted">No moderation reports have been filed.</p>
+              <p className="text-sm text-ink-muted">
+                {reports.length === 0
+                  ? 'No moderation reports have been filed.'
+                  : `No ${reportFilter} reports right now.`}
+              </p>
             </div>
           ) : (
-            reports.map((report) => (
-              <div
-                key={report.id}
-                className="bg-surface-2 border border-hairline rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-              >
-                <div className="space-y-1">
-                  <p className="text-sm font-semibold text-ink-2">
-                    {report.reason} ·{' '}
-                    <span className="text-xs font-normal text-ink-muted">
-                      {report.targetType} ({report.targetId})
-                    </span>
-                  </p>
-                  {report.details && (
-                    <p className="text-xs text-ink-muted leading-relaxed">{report.details}</p>
-                  )}
-                  <p className="text-[11px] text-ink-subtle">
-                    Status: <strong className="text-accent-strong">{report.status}</strong> ·{' '}
-                    {formatRelativeTime(report.createdAt)}
-                  </p>
-                </div>
+            <div className="space-y-3">
+              {filteredReports.map((report) => {
+                const reporter = report.reporterId ? reportTargets.users[report.reporterId] : null;
+                const reportedPost =
+                  report.targetType === 'post' ? reportTargets.posts[report.targetId] : null;
+                const reportedPoll =
+                  report.targetType === 'post' ? reportTargets.polls[report.targetId] : null;
+                const reportedComment =
+                  report.targetType === 'comment' ? reportTargets.comments[report.targetId] : null;
+                const reportedUser =
+                  report.targetType === 'user'
+                    ? reportTargets.users[report.targetId] ||
+                      (report.targetAuthorId ? reportTargets.users[report.targetAuthorId] : null)
+                    : null;
+                const targetExists = Boolean(reportedPost || reportedPoll);
+                const statusColor =
+                  report.status === 'open'
+                    ? 'text-accent-strong'
+                    : report.status === 'resolved'
+                    ? 'text-emerald-400'
+                    : 'text-ink-subtle';
 
-                {report.status === 'open' && (
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {report.targetType === 'post' && (
-                      <button
-                        type="button"
-                        onClick={() => handleResolveReport(report, true)}
-                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 text-white hover:bg-rose-500 inline-flex items-center gap-1.5"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Remove Post</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => handleResolveReport(report, false)}
-                      className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-accent-strong/40 text-accent-strong hover:bg-accent-strong/10 inline-flex items-center gap-1.5"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      <span>Resolve</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDismissReport(report)}
-                      className="px-3 py-1.5 rounded-lg text-xs font-medium border border-hairline text-ink-muted hover:text-ink-2 inline-flex items-center gap-1.5"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      <span>Dismiss</span>
-                    </button>
+                return (
+                  <div
+                    key={report.id}
+                    className="bg-surface-2 border border-hairline rounded-2xl p-5 space-y-3.5"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                      <div className="space-y-1 min-w-0">
+                        <p className="text-sm font-semibold text-ink-2">
+                          {report.reason}{' '}
+                          <span className={`text-xs font-semibold capitalize ${statusColor}`}>
+                            · {report.status}
+                          </span>{' '}
+                          <span className="text-xs font-normal text-ink-subtle">
+                            · {formatRelativeTime(report.createdAt)}
+                          </span>
+                        </p>
+                        <p className="text-xs text-ink-muted">
+                          Reported by{' '}
+                          {reporter ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenProfile?.(reporter.uid)}
+                              className="font-medium text-ink-2 hover:text-accent-strong"
+                            >
+                              {reporter.fullName} (@{reporter.username})
+                            </button>
+                          ) : (
+                            <span>Member</span>
+                          )}
+                          {' · '}
+                          <span className="capitalize">{report.targetType}</span>
+                        </p>
+                        {report.details && (
+                          <p className="text-xs text-ink-2 leading-relaxed pt-0.5">
+                            {report.details}
+                          </p>
+                        )}
+                      </div>
+
+                      {report.status === 'open' && (
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {report.targetType === 'post' && targetExists && (
+                            <button
+                              type="button"
+                              onClick={() => handleResolveReport(report, true)}
+                              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 text-white hover:bg-rose-500 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>{reportedPoll && !reportedPost ? 'Remove Poll' : 'Remove Post'}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleResolveReport(report, false)}
+                            className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-accent-strong/40 text-accent-strong hover:bg-accent-strong/10 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Resolve</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDismissReport(report)}
+                            className="px-3 py-1.5 rounded-lg text-xs font-medium border border-hairline text-ink-muted hover:text-ink-2 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>Dismiss</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Exact Reported Target Preview */}
+                    <div className="rounded-xl bg-canvas-alt border border-hairline p-3.5">
+                      {targetsLoading &&
+                      !reportedPost &&
+                      !reportedPoll &&
+                      !reportedComment &&
+                      !reportedUser ? (
+                        <p className="text-xs text-ink-subtle">Loading reported content...</p>
+                      ) : report.targetType === 'post' ? (
+                        reportedPost ? (
+                          <div className="flex flex-col sm:flex-row sm:items-start gap-3.5">
+                            {reportedPost.mediaType === 'image' && reportedPost.mediaUrl ? (
+                              <ReportMediaThumb
+                                src={reportedPost.mediaUrl}
+                                alt={reportedPost.caption || 'Reported post'}
+                              />
+                            ) : reportedPost.mediaType === 'video' ? (
+                              <div className="w-20 h-20 rounded-xl bg-surface-2 border border-hairline flex flex-col items-center justify-center gap-1 text-ink-muted shrink-0">
+                                <Video className="w-5 h-5" />
+                                <span className="text-[10px]">Video</span>
+                              </div>
+                            ) : null}
+
+                            <div className="flex-1 min-w-0 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenProfile?.(reportedPost.authorId)}
+                                  className="flex items-center gap-2 text-left min-w-0 group"
+                                >
+                                  <Avatar
+                                    src={reportedPost.authorAvatarUrl}
+                                    name={reportedPost.authorName}
+                                    size="xs"
+                                  />
+                                  <p className="text-xs font-semibold text-ink-2 group-hover:text-accent-strong truncate">
+                                    {reportedPost.authorName}{' '}
+                                    <span className="font-normal text-ink-muted">
+                                      @{reportedPost.authorUsername}
+                                    </span>
+                                  </p>
+                                </button>
+                                <span className="text-[11px] text-ink-subtle shrink-0">
+                                  {formatRelativeTime(reportedPost.createdAt)}
+                                </span>
+                              </div>
+
+                              <p className="text-xs text-ink-2 leading-relaxed line-clamp-3 break-words">
+                                {reportedPost.caption || 'Photo post without caption'}
+                              </p>
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                <span className="text-[11px] text-ink-subtle font-mono tabular-nums">
+                                  {formatCount(reportedPost.likesCount || 0)} likes ·{' '}
+                                  {formatCount(reportedPost.commentsCount || 0)} comments
+                                </span>
+                                {onOpenPost && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenPost(reportedPost.id)}
+                                    className="text-xs font-semibold text-accent-strong hover:text-accent inline-flex items-center gap-1"
+                                  >
+                                    <span>View Post</span>
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        ) : reportedPoll ? (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => onOpenProfile?.(reportedPoll.authorId)}
+                                className="flex items-center gap-2 text-left min-w-0 group"
+                              >
+                                <Avatar
+                                  src={reportedPoll.authorAvatarUrl}
+                                  name={reportedPoll.authorName}
+                                  size="xs"
+                                />
+                                <p className="text-xs font-semibold text-ink-2 group-hover:text-accent-strong truncate">
+                                  {reportedPoll.authorName}{' '}
+                                  <span className="font-normal text-ink-muted">
+                                    @{reportedPoll.authorUsername} · Poll
+                                  </span>
+                                </p>
+                              </button>
+                              <span className="text-[11px] text-ink-subtle font-mono tabular-nums shrink-0">
+                                {formatCount(reportedPoll.totalVotes || 0)} votes
+                              </span>
+                            </div>
+                            <p className="text-xs text-ink-2 leading-relaxed break-words">
+                              {reportedPoll.question}
+                            </p>
+                          </div>
+                        ) : (
+                          <p className="text-xs text-ink-muted">
+                            This post is no longer available (it may have already been removed).
+                          </p>
+                        )
+                      ) : report.targetType === 'comment' ? (
+                        reportedComment ? (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => onOpenProfile?.(reportedComment.authorId)}
+                                className="flex items-center gap-2 text-left min-w-0 group"
+                              >
+                                <Avatar
+                                  src={reportedComment.authorAvatarUrl}
+                                  name={reportedComment.authorName}
+                                  size="xs"
+                                />
+                                <p className="text-xs font-semibold text-ink-2 group-hover:text-accent-strong truncate">
+                                  {reportedComment.authorName}{' '}
+                                  <span className="font-normal text-ink-muted">
+                                    @{reportedComment.authorUsername}
+                                  </span>
+                                </p>
+                              </button>
+                              {onOpenPost && reportedComment.postId && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenPost(reportedComment.postId, reportedComment.id)
+                                  }
+                                  className="text-xs font-semibold text-accent-strong hover:text-accent inline-flex items-center gap-1 shrink-0"
+                                >
+                                  <span>View in Post</span>
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                            <p className="text-xs text-ink-2 leading-relaxed break-words">
+                              {reportedComment.text}
+                            </p>
+                          </div>
+                        ) : (
+                          <p className="text-xs text-ink-muted">
+                            This comment is no longer available.
+                          </p>
+                        )
+                      ) : reportedUser ? (
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <Avatar
+                              src={reportedUser.avatarUrl}
+                              name={reportedUser.fullName}
+                              size="sm"
+                            />
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-ink-2 truncate">
+                                {reportedUser.fullName}{' '}
+                                <span className="font-normal text-ink-muted">
+                                  @{reportedUser.username}
+                                </span>
+                              </p>
+                              <p className="text-[11px] text-ink-subtle truncate">
+                                {reportedUser.hostel || 'No hostel listed'} ·{' '}
+                                {reportedUser.isSuspended ? 'Suspended' : 'Active'}
+                              </p>
+                            </div>
+                          </div>
+                          {onOpenProfile && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenProfile(reportedUser.uid)}
+                              className="text-xs font-semibold text-accent-strong hover:text-accent inline-flex items-center gap-1 shrink-0"
+                            >
+                              <span>View Profile</span>
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <p className="text-xs text-ink-muted">
+                          This account profile is no longer available.
+                        </p>
+                      )}
+                    </div>
                   </div>
-                )}
-              </div>
-            ))
+                );
+              })}
+            </div>
           )}
         </div>
       ) : tab === 'members' ? (
@@ -321,10 +718,14 @@ export function AdminPage() {
               key={m.uid}
               className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
             >
-              <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => onOpenProfile?.(m.uid)}
+                className="flex items-center gap-3 min-w-0 text-left group"
+              >
                 <Avatar src={m.avatarUrl} name={m.fullName} size="sm" />
                 <div className="min-w-0">
-                  <p className="text-sm font-semibold text-ink-2 truncate">
+                  <p className="text-sm font-semibold text-ink-2 group-hover:text-accent-strong truncate">
                     {m.fullName}{' '}
                     <span className="text-xs font-normal text-ink-muted">@{m.username}</span>
                   </p>
@@ -333,7 +734,7 @@ export function AdminPage() {
                     {m.isSuspended ? 'Suspended' : 'Active'}
                   </p>
                 </div>
-              </div>
+              </button>
 
               {m.uid !== profile?.uid && (
                 <button

@@ -393,6 +393,14 @@
         "senderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "recipientId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "messageType": { "type": "string", "enum": ["text", "voice"] },
+        "audioUrl": { "type": "string", "maxLength": 600000 },
+        "audioDuration": { "type": "number" },
+        "replyToMessageId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "replyToSenderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "replyToSenderName": { "type": "string", "maxLength": 64 },
+        "replyToText": { "type": "string", "maxLength": 200 },
+        "replyToType": { "type": "string", "enum": ["text", "voice"] },
         "isRead": { "type": "boolean" },
         "readAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" }
@@ -583,6 +591,55 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "pollId", "userId", "optionIndex", "createdAt"]
+    },
+    "DailyAnalytics": {
+      "title": "DailyAnalytics",
+      "description": "Aggregated UTC daily traffic and screen-view counters for the admin analytics console.",
+      "type": "object",
+      "properties": {
+        "dateKey": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^20[0-9]{2}-[01][0-9]-[0-3][0-9]$" },
+        "views": { "type": "integer" },
+        "visits": { "type": "integer" },
+        "uniqueVisitors": { "type": "integer" },
+        "postViews": { "type": "integer" },
+        "storyViews": { "type": "integer" },
+        "webViews": { "type": "integer" },
+        "androidViews": { "type": "integer" },
+        "pageFeed": { "type": "integer" },
+        "pageExplore": { "type": "integer" },
+        "pageTrends": { "type": "integer" },
+        "pageMoments": { "type": "integer" },
+        "pageMessages": { "type": "integer" },
+        "pageNotifications": { "type": "integer" },
+        "pageProfile": { "type": "integer" },
+        "pageCreate": { "type": "integer" },
+        "pageSettings": { "type": "integer" },
+        "pageAdmin": { "type": "integer" },
+        "pageLanding": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "dateKey",
+        "views",
+        "visits",
+        "uniqueVisitors",
+        "postViews",
+        "storyViews",
+        "webViews",
+        "androidViews",
+        "pageFeed",
+        "pageExplore",
+        "pageTrends",
+        "pageMoments",
+        "pageMessages",
+        "pageNotifications",
+        "pageProfile",
+        "pageCreate",
+        "pageSettings",
+        "pageAdmin",
+        "pageLanding",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -669,6 +726,10 @@
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AdminMarker" },
       "description": "Trusted administrator records."
+    },
+    "/analyticsDaily/{dateKey}": {
+      "schema": { "$ref": "#/entities/DailyAnalytics" },
+      "description": "Daily aggregated views, visits, and per-page metrics readable only by admins."
     }
   }
 }

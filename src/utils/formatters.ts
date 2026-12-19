@@ -1,8 +1,22 @@
 import { Timestamp } from 'firebase/firestore';
 
+function toSafeDate(ts: Timestamp | Date | { seconds?: number } | null | undefined): Date | null {
+  if (!ts) return null;
+  if (ts instanceof Date) return Number.isNaN(ts.getTime()) ? null : ts;
+  if (typeof (ts as Timestamp).toDate === 'function') {
+    const d = (ts as Timestamp).toDate();
+    return d instanceof Date && !Number.isNaN(d.getTime()) ? d : null;
+  }
+  if (typeof (ts as { seconds?: unknown }).seconds === 'number') {
+    const d = new Date((ts as { seconds: number }).seconds * 1000);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  return null;
+}
+
 export function formatRelativeTime(ts: Timestamp | Date | null | undefined): string {
-  if (!ts) return 'Just now';
-  const date = ts instanceof Date ? ts : ts.toDate();
+  const date = toSafeDate(ts);
+  if (!date) return 'Just now';
   const diffSec = Math.floor((Date.now() - date.getTime()) / 1000);
   if (diffSec < 60) return 'Just now';
   const diffMin = Math.floor(diffSec / 60);
@@ -15,8 +29,8 @@ export function formatRelativeTime(ts: Timestamp | Date | null | undefined): str
 }
 
 export function formatShortDate(ts: Timestamp | Date | null | undefined): string {
-  if (!ts) return 'Today';
-  const date = ts instanceof Date ? ts : ts.toDate();
+  const date = toSafeDate(ts);
+  if (!date) return 'Today';
   return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 }
 

@@ -116,7 +116,7 @@ export async function fetchActiveStories(maxCount = 50): Promise<StoryItem[]> {
     const snap = await getDocs(q);
     const nowMs = Date.now();
     return snap.docs
-      .map((d) => d.data() as StoryItem)
+      .map((d) => ({ ...(d.data() as StoryItem), id: d.id }))
       .filter((story) => !story.expiresAt || story.expiresAt.toMillis() > nowMs)
       .sort((a, b) => getPendingSafeMillis(b.createdAt) - getPendingSafeMillis(a.createdAt));
   } catch (error) {
@@ -138,7 +138,7 @@ export function subscribeActiveStories(
     (snap) => {
       const nowMs = Date.now();
       const items = snap.docs
-        .map((d) => d.data() as StoryItem)
+        .map((d) => ({ ...(d.data() as StoryItem), id: d.id }))
         .filter((story) => !story.expiresAt || story.expiresAt.toMillis() > nowMs)
         .sort((a, b) => getPendingSafeMillis(b.createdAt) - getPendingSafeMillis(a.createdAt));
       callback(items);
@@ -175,6 +175,9 @@ export async function toggleLikeStory(
   actor: UserProfile,
   currentlyLiked: boolean
 ): Promise<void> {
+  if (!story.id) {
+    throw new Error('This story is no longer available.');
+  }
   const likeId = `${story.id}_${actor.uid}`;
   const likeRef = doc(db, 'storyLikes', likeId);
   const storyRef = doc(db, 'stories', story.id);
@@ -190,8 +193,12 @@ export async function toggleLikeStory(
       const storyData = storySnap.data() as Partial<StoryItem>;
       const existingLikes =
         typeof storyData.likesCount === 'number' && Number.isFinite(storyData.likesCount)
-          ? Math.max(0, storyData.likesCount)
+          ? Math.max(0, Math.floor(storyData.likesCount))
           : 0;
+      const storyAuthorId =
+        typeof storyData.authorId === 'string' && storyData.authorId.trim()
+          ? storyData.authorId.trim()
+          : story.authorId;
 
       if (currentlyLiked) {
         if (!likeSnap.exists()) return;
@@ -204,7 +211,7 @@ export async function toggleLikeStory(
         tx.set(likeRef, {
           id: likeId,
           storyId: story.id,
-          storyAuthorId: story.authorId,
+          storyAuthorId,
           userId: actor.uid,
           userUsername: authorUsername,
           userName: authorName,
@@ -217,11 +224,6 @@ export async function toggleLikeStory(
       }
     });
   } catch (error) {
-    if (isPermissionDeniedError(error)) {
-      throw new Error(
-        'Story likes require the updated Firestore security rules to be published first.'
-      );
-    }
     if (error instanceof Error && error.message === 'This story is no longer available.') {
       throw error;
     }
@@ -241,7 +243,7 @@ export async function fetchStoryLikers(
     );
     const snap = await getDocs(q);
     return snap.docs
-      .map((d) => d.data() as StoryLike)
+      .map((d) => ({ ...(d.data() as StoryLike), id: d.id }))
       .filter((item) => item.storyId === storyId)
       .sort((a, b) => getPendingSafeMillis(b.createdAt) - getPendingSafeMillis(a.createdAt));
   } catch (error) {

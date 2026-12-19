@@ -457,6 +457,21 @@
       background: var(--hf-canvas);
     }
   }
+
+  /* Avoid expensive per-card backdrop blur while scrolling on mobile GPUs */
+  @media (max-width: 767px) {
+    .glass-card,
+    .glass-card-interactive {
+      background: var(--hf-surface);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
+  }
+}
+
+.hf-feed-item {
+  content-visibility: auto;
+  contain-intrinsic-size: 1px 480px;
 }
 
 .tabular-nums {

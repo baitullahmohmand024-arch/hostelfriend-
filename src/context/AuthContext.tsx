@@ -194,26 +194,43 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const loadUserRecords = useCallback(async (user: User) => {
     const verified = isUserVerified(user);
-    const [prof, privInitial, adminFlag, notifPrefs] = await Promise.all([
+    const [prof, adminFlag] = await Promise.all([
       getUserProfile(user.uid),
-      getUserPrivateSettings(user.uid),
       checkIsAdmin(user.uid, user.email, user.emailVerified),
-      verified
-        ? getOrInitNotificationPreferences(user.uid)
-        : Promise.resolve(getDefaultNotificationPreferences(user.uid)),
     ]);
-    let priv = privInitial;
-    if (prof && !priv && verified) {
-      try {
-        priv = await ensureUserPrivateSettings(user.uid, user.email || '');
-      } catch {
-        priv = null;
-      }
-    }
+    if (auth.currentUser?.uid !== user.uid) return prof;
+
     setProfile(prof);
-    setPrivateSettings(priv);
     setIsAdmin(adminFlag);
-    setNotificationPreferences(notifPrefs);
+
+    // Hydrate secondary settings and preferences without blocking initial render
+    void Promise.all([
+      getUserPrivateSettings(user.uid).catch(() => null),
+      verified
+        ? getOrInitNotificationPreferences(user.uid).catch(() =>
+            getDefaultNotificationPreferences(user.uid)
+          )
+        : Promise.resolve(getDefaultNotificationPreferences(user.uid)),
+    ]).then(async ([privInitial, notifPrefs]) => {
+      if (auth.currentUser?.uid !== user.uid) return;
+      let priv = privInitial;
+      if (prof && !priv && verified) {
+        try {
+          priv = await ensureUserPrivateSettings(user.uid, user.email || '');
+        } catch {
+          priv = null;
+        }
+      }
+      if (auth.currentUser?.uid !== user.uid) return;
+      if (prof) {
+        setPrivateSettings(priv);
+        setNotificationPreferences(notifPrefs);
+      } else {
+        if (priv) setPrivateSettings(priv);
+        setNotificationPreferences((prev) => prev ?? notifPrefs);
+      }
+    });
+
     return prof;
   }, []);
 
@@ -296,7 +313,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setNotificationsLoading(true);
     setNotificationsError(null);
 
-    const PAGE_SIZE = 60;
+    const PAGE_SIZE = 25;
     const unsubNotifs = subscribeNotificationsFeed(
       activeUid,
       PAGE_SIZE,

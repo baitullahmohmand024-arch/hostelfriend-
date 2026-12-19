@@ -59,6 +59,8 @@ export function formatUserFriendlyError(
   if (!(error instanceof Error)) return fallback;
   const raw = error.message || '';
 
+  const technicalPattern = /firestore|firebaseerror|security rules|firestore\.rules/i;
+
   // Parse structured FirestoreErrorInfo JSON thrown by handleFirestoreError
   if (raw.startsWith('{') && raw.endsWith('}')) {
     try {
@@ -66,19 +68,30 @@ export function formatUserFriendlyError(
       const inner = parsed.error || '';
       const innerLower = inner.toLowerCase();
       if (innerLower.includes('permission') || innerLower.includes('insufficient')) {
-        return 'Permission denied by Firestore rules. Ensure your account is verified and the latest firestore.rules are published to your Firebase project.';
+        const hasPhoneProvider = Boolean(
+          parsed.authInfo?.providerInfo?.some((p) => p.providerId === 'phone')
+        );
+        if (
+          Boolean(parsed.authInfo?.email) &&
+          parsed.authInfo?.emailVerified === false &&
+          !hasPhoneProvider
+        ) {
+          return 'Please verify your email address and try again.';
+        }
+        return 'Unable to complete this right now. Please try again in a moment.';
       }
       if (innerLower.includes('failed-precondition') || innerLower.includes('requires an index')) {
-        return 'A required database index is missing or still building. Please try again shortly.';
+        return 'This is getting ready. Please try again in a moment.';
       }
       if (
         innerLower.includes('unavailable') ||
         innerLower.includes('offline') ||
         innerLower.includes('network')
       ) {
-        return 'Unable to reach the database. Please check your internet connection.';
+        return 'Please check your internet connection and try again.';
       }
-      if (inner) return inner;
+      if (inner && !technicalPattern.test(inner)) return inner;
+      return fallback;
     } catch {
       // Fall through to standard message checks
     }
@@ -89,20 +102,21 @@ export function formatUserFriendlyError(
     rawLower.includes('missing or insufficient permissions') ||
     rawLower.includes('permission-denied')
   ) {
-    return 'You do not have permission to access this resource. Please refresh or sign in again.';
+    return 'Unable to complete this right now. Please try again in a moment.';
   }
   if (rawLower.includes('failed-precondition') || rawLower.includes('requires an index')) {
-    return 'A required database index is missing or still building. Please try again shortly.';
+    return 'This is getting ready. Please try again in a moment.';
   }
   if (
     rawLower.includes('unavailable') ||
     rawLower.includes('client is offline') ||
     rawLower.includes('failed to get document because the client is offline')
   ) {
-    return 'Unable to reach the database. Please check your internet connection.';
+    return 'Please check your internet connection and try again.';
   }
 
-  return raw || fallback;
+  if (!raw || technicalPattern.test(raw)) return fallback;
+  return raw;
 }
 
 export function isPermissionDeniedError(error: unknown): boolean {

@@ -1,5 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Check, CheckCheck, MessageSquare, Search, Send } from 'lucide-react';
+import {
+  ArrowLeft,
+  Check,
+  CheckCheck,
+  MessageSquare,
+  Reply,
+  Search,
+  Send,
+  X,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ChatMessage, Conversation, UserProfile } from '../types';
@@ -7,14 +16,282 @@ import {
   getOrCreateConversation,
   markConversationRead,
   sendMessage,
+  SendMessageReplyTarget,
   setConversationTyping,
   subscribeConversations,
   subscribeMessages,
 } from '../services/socialService';
 import { fetchDiscoverMembers } from '../services/userService';
 import { Avatar } from '../components/Avatar';
+import { formatUserFriendlyError, isPermissionDeniedError } from '../lib/firestoreError';
 import { formatRelativeTime } from '../utils/formatters';
 import { playSound } from '../utils/soundVfx';
+
+const TYPING_TTL_MS = 8000;
+const TYPING_IDLE_MS = 3500;
+const TYPING_HEARTBEAT_MS = 3000;
+const SWIPE_THRESHOLD = 50;
+const SWIPE_MAX = 68;
+
+const LEGACY_REPLY_PATTERN = /^↩ ([^\n:]{1,48}): "([^\n"]{0,100})"\n([\s\S]+)$/;
+const LEGACY_VOICE_PATTERN =
+  /^\[voice:\d+(?:\.\d+)?\](?:\/api\/media\/[a-zA-Z0-9._-]+|https:\/\/[^\s]+)$/;
+
+function parseLegacyReplyText(text: string): {
+  senderName: string;
+  snippet: string;
+  body: string;
+} | null {
+  const match = LEGACY_REPLY_PATTERN.exec(text);
+  if (!match) return null;
+  return {
+    senderName: match[1].trim(),
+    snippet: match[2].trim(),
+    body: match[3],
+  };
+}
+
+function isLegacyVoiceText(text: string): boolean {
+  return LEGACY_VOICE_PATTERN.test(text.trim());
+}
+
+function getSafeTimestampMillis(ts: unknown): number | null {
+  if (!ts || typeof ts !== 'object') return null;
+  if ('toMillis' in ts && typeof (ts as { toMillis?: unknown }).toMillis === 'function') {
+    const ms = (ts as { toMillis: () => number }).toMillis();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if ('seconds' in ts && typeof (ts as { seconds?: unknown }).seconds === 'number') {
+    return (ts as { seconds: number }).seconds * 1000;
+  }
+  return null;
+}
+
+function getConversationPreview(rawText: unknown): string {
+  const safe = typeof rawText === 'string' ? rawText : '';
+  if (!safe) return '';
+  const reply = parseLegacyReplyText(safe);
+  const body = reply ? reply.body : safe;
+  if (safe === 'Voice message' || isLegacyVoiceText(body)) {
+    return 'Voice message';
+  }
+  return body;
+}
+
+function isOtherTypingInConv(
+  conv: Conversation,
+  myUid: string | undefined,
+  nowMs: number
+): boolean {
+  if (!myUid) return false;
+  const isA = conv.participantAId === myUid;
+  const otherUid = isA ? conv.participantBId : conv.participantAId;
+  const otherTypingTs = isA ? conv.typingBAt : conv.typingAAt;
+  const typingMs = getSafeTimestampMillis(otherTypingTs);
+  if (typingMs === null) return false;
+  if (nowMs - typingMs > TYPING_TTL_MS) return false;
+  const lastMsgMs = getSafeTimestampMillis(conv.lastMessageAt);
+  if (conv.lastMessageSenderId === otherUid && lastMsgMs !== null && lastMsgMs > typingMs) {
+    return false;
+  }
+  return true;
+}
+
+interface SwipeableMessageRowProps {
+  msgId: string;
+  mine: boolean;
+  highlighted: boolean;
+  onReply: () => void;
+  registerNode: (id: string, el: HTMLDivElement | null) => void;
+  children: React.ReactNode;
+}
+
+function SwipeableMessageRow({
+  msgId,
+  mine,
+  highlighted,
+  onReply,
+  registerNode,
+  children,
+}: SwipeableMessageRowProps) {
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const hintRef = useRef<HTMLDivElement | null>(null);
+  const rowAnimRef = useRef<Animation | null>(null);
+  const hintAnimRef = useRef<Animation | null>(null);
+  const gestureRef = useRef<{
+    startX: number;
+    startY: number;
+    locked: 'h' | 'v' | null;
+    offset: number;
+    crossed: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      rowAnimRef.current?.cancel();
+      hintAnimRef.current?.cancel();
+    };
+  }, []);
+
+  const applyDragTransform = (offsetPx: number) => {
+    const rowEl = rowRef.current;
+    const hintEl = hintRef.current;
+    const progress = Math.min(1, Math.abs(offsetPx) / SWIPE_THRESHOLD);
+
+    if (rowEl && typeof rowEl.animate === 'function') {
+      rowAnimRef.current?.cancel();
+      rowAnimRef.current = rowEl.animate([{ transform: `translateX(${offsetPx}px)` }], {
+        duration: 0,
+        fill: 'forwards',
+      });
+    }
+    if (hintEl && typeof hintEl.animate === 'function') {
+      hintAnimRef.current?.cancel();
+      hintAnimRef.current = hintEl.animate(
+        [
+          {
+            opacity: progress,
+            transform: `translateY(-50%) scale(${0.75 + 0.25 * progress})`,
+          },
+        ],
+        { duration: 0, fill: 'forwards' }
+      );
+    }
+  };
+
+  const resetTransform = (fromOffset: number) => {
+    const rowEl = rowRef.current;
+    const hintEl = hintRef.current;
+    const startProgress = Math.min(1, Math.abs(fromOffset) / SWIPE_THRESHOLD);
+
+    rowAnimRef.current?.cancel();
+    hintAnimRef.current?.cancel();
+
+    if (fromOffset === 0) return;
+
+    if (rowEl && typeof rowEl.animate === 'function') {
+      const anim = rowEl.animate(
+        [{ transform: `translateX(${fromOffset}px)` }, { transform: 'translateX(0px)' }],
+        { duration: 180, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' }
+      );
+      rowAnimRef.current = anim;
+      anim.onfinish = () => {
+        anim.cancel();
+        if (rowAnimRef.current === anim) rowAnimRef.current = null;
+      };
+    }
+
+    if (hintEl && typeof hintEl.animate === 'function') {
+      const anim = hintEl.animate(
+        [
+          {
+            opacity: startProgress,
+            transform: `translateY(-50%) scale(${0.75 + 0.25 * startProgress})`,
+          },
+          { opacity: 0, transform: 'translateY(-50%) scale(0.75)' },
+        ],
+        { duration: 160, easing: 'ease-out' }
+      );
+      hintAnimRef.current = anim;
+      anim.onfinish = () => {
+        anim.cancel();
+        if (hintAnimRef.current === anim) hintAnimRef.current = null;
+      };
+    }
+  };
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    gestureRef.current = {
+      startX: touch.clientX,
+      startY: touch.clientY,
+      locked: null,
+      offset: 0,
+      crossed: false,
+    };
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const state = gestureRef.current;
+    if (!state || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    const dx = touch.clientX - state.startX;
+    const dy = touch.clientY - state.startY;
+
+    if (state.locked === null) {
+      if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) {
+        state.locked = 'v';
+        return;
+      }
+      if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+        state.locked = 'h';
+      } else {
+        return;
+      }
+    }
+
+    if (state.locked !== 'h') return;
+
+    // Swipe right on received messages, swipe left on sent messages
+    const clamped = mine
+      ? Math.max(-SWIPE_MAX, Math.min(0, dx * 0.85))
+      : Math.min(SWIPE_MAX, Math.max(0, dx * 0.85));
+
+    if (clamped === state.offset) return;
+    state.offset = clamped;
+    applyDragTransform(clamped);
+
+    const absOffset = Math.abs(clamped);
+    if (!state.crossed && absOffset >= SWIPE_THRESHOLD) {
+      state.crossed = true;
+      try {
+        navigator.vibrate?.(12);
+      } catch {
+        // Ignore haptics errors on unsupported devices
+      }
+    } else if (state.crossed && absOffset < SWIPE_THRESHOLD - 8) {
+      state.crossed = false;
+    }
+  };
+
+  const finishTouch = (cancelled: boolean) => {
+    const state = gestureRef.current;
+    gestureRef.current = null;
+    if (!state) return;
+    const shouldReply = !cancelled && state.locked === 'h' && Math.abs(state.offset) >= SWIPE_THRESHOLD;
+    resetTransform(state.offset);
+    if (shouldReply) {
+      onReply();
+    }
+  };
+
+  return (
+    <div
+      ref={(el) => registerNode(msgId, el)}
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={() => finishTouch(false)}
+      onTouchCancel={() => finishTouch(true)}
+      className={`relative group touch-pan-y select-text rounded-2xl transition-shadow duration-300 ${
+        highlighted ? 'ring-2 ring-accent/70 ring-offset-2 ring-offset-canvas-alt' : ''
+      }`}
+    >
+      <div
+        ref={hintRef}
+        aria-hidden="true"
+        className={`pointer-events-none opacity-0 absolute top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-surface-2 border border-hairline text-accent-strong flex items-center justify-center ${
+          mine ? 'right-1' : 'left-1'
+        }`}
+      >
+        <Reply className="w-4 h-4" />
+      </div>
+      <div ref={rowRef} className={`flex flex-col will-change-transform ${mine ? 'items-end' : 'items-start'}`}>
+        {children}
+      </div>
+    </div>
+  );
+}
 
 interface MessagesPageProps {
   initialTargetUser?: UserProfile | null;
@@ -42,32 +319,20 @@ export function MessagesPage({
   const [memberSearch, setMemberSearch] = useState('');
   const [allMembers, setAllMembers] = useState<UserProfile[]>([]);
   const [loadingConvs, setLoadingConvs] = useState(true);
+  const [replyingTo, setReplyingTo] = useState<SendMessageReplyTarget | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+
   const bottomRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const messageNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const highlightTimerRef = useRef<number | null>(null);
+  const membersLoadedRef = useRef(false);
   const prevMsgCountRef = useRef<number | null>(null);
   const markingReadIdsRef = useRef<Set<string>>(new Set());
+  const inFlightReadConvRef = useRef<Set<string>>(new Set());
+  const readReceiptBlockedConvRef = useRef<Set<string>>(new Set());
+  const readReceiptRetryAfterRef = useRef<Map<string, number>>(new Map());
   const latestMessagesRef = useRef<ChatMessage[]>([]);
-
-const TYPING_TTL_MS = 8000;
-const TYPING_IDLE_MS = 3500;
-const TYPING_HEARTBEAT_MS = 3000;
-
-function isOtherTypingInConv(conv: Conversation, myUid: string | undefined, nowMs: number): boolean {
-  if (!myUid) return false;
-  const isA = conv.participantAId === myUid;
-  const otherUid = isA ? conv.participantBId : conv.participantAId;
-  const otherTypingTs = isA ? conv.typingBAt : conv.typingAAt;
-  if (!otherTypingTs) return false;
-  const typingMs = otherTypingTs.toMillis();
-  if (nowMs - typingMs > TYPING_TTL_MS) return false;
-  if (
-    conv.lastMessageSenderId === otherUid &&
-    conv.lastMessageAt &&
-    conv.lastMessageAt.toMillis() > typingMs
-  ) {
-    return false;
-  }
-  return true;
-}
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const typingActiveRef = useRef(false);
@@ -111,16 +376,34 @@ function isOtherTypingInConv(conv: Conversation, myUid: string | undefined, nowM
   // Load conversations list in real time
   useEffect(() => {
     if (!profile) return;
+    membersLoadedRef.current = false;
+    readReceiptBlockedConvRef.current.clear();
+    readReceiptRetryAfterRef.current.clear();
+    setAllMembers([]);
     setLoadingConvs(true);
-    const unsub = subscribeConversations(profile.uid, (list) => {
-      setConversations(list);
-      setLoadingConvs(false);
-    });
-    fetchDiscoverMembers(40)
-      .then((m) => setAllMembers(m.filter((u) => u.uid !== profile.uid)))
-      .catch(() => {});
+    const unsub = subscribeConversations(
+      profile.uid,
+      (list) => {
+        setConversations(list);
+        setLoadingConvs(false);
+      },
+      () => {
+        setLoadingConvs(false);
+      }
+    );
     return () => unsub();
   }, [profile]);
+
+  // Defer member directory fetch until the user actually searches for someone
+  useEffect(() => {
+    if (!profile || membersLoadedRef.current || !memberSearch.trim()) return;
+    membersLoadedRef.current = true;
+    fetchDiscoverMembers(40)
+      .then((m) => setAllMembers(m.filter((u) => u.uid !== profile.uid)))
+      .catch(() => {
+        membersLoadedRef.current = false;
+      });
+  }, [profile, memberSearch]);
 
   // Open target user conversation if navigated from a Profile
   useEffect(() => {
@@ -153,22 +436,58 @@ function isOtherTypingInConv(conv: Conversation, myUid: string | undefined, nowM
   const syncReadReceipts = useCallback(
     (msgs: ChatMessage[]) => {
       const conv = activeConversationRef.current;
-      if (!profile || !conv) return;
+      if (!profile || !conv?.id) return;
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (
+        readReceiptBlockedConvRef.current.has(conv.id) ||
+        inFlightReadConvRef.current.has(conv.id)
+      ) {
+        return;
+      }
+      const retryAfter = readReceiptRetryAfterRef.current.get(conv.id) || 0;
+      if (retryAfter > Date.now()) return;
 
       const pendingUnread = msgs.filter(
         (m) =>
-          m.recipientId === profile.uid && !m.isRead && !markingReadIdsRef.current.has(m.id)
+          m?.id &&
+          m.recipientId === profile.uid &&
+          !m.isRead &&
+          !markingReadIdsRef.current.has(m.id)
       );
       const isA = conv.participantAId === profile.uid;
-      const unreadCount = isA ? conv.unreadByA : conv.unreadByB;
+      const unreadCount = Number(isA ? conv.unreadByA : conv.unreadByB) || 0;
 
       if (pendingUnread.length === 0 && unreadCount <= 0) return;
 
+      const targetConvId = conv.id;
+      inFlightReadConvRef.current.add(targetConvId);
       pendingUnread.forEach((m) => markingReadIdsRef.current.add(m.id));
-      markConversationRead(conv, profile.uid, pendingUnread).catch(() => {
-        pendingUnread.forEach((m) => markingReadIdsRef.current.delete(m.id));
-      });
+      markConversationRead(conv, profile.uid, pendingUnread)
+        .then(() => {
+          readReceiptRetryAfterRef.current.delete(targetConvId);
+          inFlightReadConvRef.current.delete(targetConvId);
+          const hasMorePending =
+            activeConversationRef.current?.id === targetConvId &&
+            latestMessagesRef.current.some(
+              (m) =>
+                m?.id &&
+                m.recipientId === profile.uid &&
+                !m.isRead &&
+                !markingReadIdsRef.current.has(m.id)
+            );
+          if (hasMorePending) {
+            syncReadReceipts(latestMessagesRef.current);
+          }
+        })
+        .catch((err) => {
+          inFlightReadConvRef.current.delete(targetConvId);
+          if (isPermissionDeniedError(err)) {
+            readReceiptBlockedConvRef.current.add(targetConvId);
+          } else {
+            pendingUnread.forEach((m) => markingReadIdsRef.current.delete(m.id));
+            readReceiptRetryAfterRef.current.set(targetConvId, Date.now() + 15000);
+          }
+        });
     },
     [profile]
   );
@@ -183,23 +502,31 @@ function isOtherTypingInConv(conv: Conversation, myUid: string | undefined, nowM
       return;
     }
     prevMsgCountRef.current = null;
-    if (activeConversationRef.current) {
-      syncReadReceipts([]);
-    }
-    const unsub = subscribeMessages(selectedConvId, profile.uid, (msgs) => {
-      latestMessagesRef.current = msgs;
-      setMessages(msgs);
-      if (
-        prevMsgCountRef.current !== null &&
-        msgs.length > prevMsgCountRef.current &&
-        msgs[msgs.length - 1]?.senderId !== profile.uid
-      ) {
-        playSound('message');
+    const unsub = subscribeMessages(
+      selectedConvId,
+      profile.uid,
+      (msgs) => {
+        const wasInitialLoad = prevMsgCountRef.current === null;
+        latestMessagesRef.current = msgs;
+        setMessages(msgs);
+        if (
+          !wasInitialLoad &&
+          msgs.length > prevMsgCountRef.current! &&
+          msgs[msgs.length - 1]?.senderId !== profile.uid
+        ) {
+          playSound('message');
+        }
+        prevMsgCountRef.current = msgs.length;
+        syncReadReceipts(msgs);
+        window.setTimeout(
+          () => bottomRef.current?.scrollIntoView({ behavior: wasInitialLoad ? 'auto' : 'smooth' }),
+          wasInitialLoad ? 20 : 60
+        );
+      },
+      () => {
+        // Listener error already logged; keep UI stable without crashing the chat view
       }
-      prevMsgCountRef.current = msgs.length;
-      syncReadReceipts(msgs);
-      setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
-    });
+    );
 
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
@@ -221,10 +548,10 @@ function isOtherTypingInConv(conv: Conversation, myUid: string | undefined, nowM
 
   // Keep conversation unread counter cleared when new messages arrive in the active thread
   useEffect(() => {
-    if (!activeConversation) return;
+    if (!selectedConvId || prevMsgCountRef.current === null) return;
     syncReadReceipts(latestMessagesRef.current);
   }, [
-    activeConversation,
+    selectedConvId,
     activeConversation?.unreadByA,
     activeConversation?.unreadByB,
     syncReadReceipts,
@@ -304,24 +631,103 @@ function isOtherTypingInConv(conv: Conversation, myUid: string | undefined, nowM
     }, TYPING_IDLE_MS);
   };
 
+  // Clear reply target when switching conversations
+  useEffect(() => {
+    setReplyingTo(null);
+    setHighlightedMsgId(null);
+  }, [selectedConvId]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const registerMessageNode = useCallback((id: string, el: HTMLDivElement | null) => {
+    if (el) {
+      messageNodesRef.current.set(id, el);
+    } else {
+      messageNodesRef.current.delete(id);
+    }
+  }, []);
+
+  const scrollToMessage = useCallback(
+    (targetId: string) => {
+      const node = messageNodesRef.current.get(targetId);
+      if (!node) {
+        showToast({ type: 'info', title: 'Original message is not loaded in view' });
+        return;
+      }
+      node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedMsgId(targetId);
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedMsgId((curr) => (curr === targetId ? null : curr));
+      }, 1600);
+    },
+    [showToast]
+  );
+
+  const handleSelectReply = useCallback(
+    (msg: ChatMessage, otherName: string) => {
+      const isMine = msg.senderId === profile?.uid;
+      const safeText = typeof msg.text === 'string' ? msg.text : '';
+      const legacyParsed =
+        msg.messageType !== 'voice' && !msg.replyToMessageId
+          ? parseLegacyReplyText(safeText)
+          : null;
+      const rawBody = legacyParsed ? legacyParsed.body : safeText;
+      const isVoiceMsg = msg.messageType === 'voice' || isLegacyVoiceText(rawBody);
+      setReplyingTo({
+        id: msg.id,
+        senderId: msg.senderId,
+        senderName: isMine
+          ? profile?.fullName || profile?.username || 'Member'
+          : otherName,
+        text: isVoiceMsg ? 'Voice message' : rawBody,
+      });
+      window.setTimeout(() => inputRef.current?.focus(), 30);
+    },
+    [profile?.fullName, profile?.uid, profile?.username]
+  );
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!profile || !selectedConv || !messageText.trim() || sending) return;
-    const other = getOtherParticipant(selectedConv);
+    const conv = activeConversationRef.current || selectedConv;
+    if (sending || !profile || !conv) return;
+    if (!messageText.trim()) return;
+    const other = getOtherParticipant(conv);
     if (blockedSet.has(other.uid)) {
       showToast({ type: 'error', title: 'Unblock this member before sending messages' });
       return;
     }
-    clearMyTyping(selectedConv);
+    clearMyTyping(conv);
     setSending(true);
     const outgoing = messageText;
+    const replySnapshot = replyingTo;
     setMessageText('');
+    setReplyingTo(null);
     try {
-      await sendMessage(selectedConv, profile.uid, outgoing, profile);
+      await sendMessage(
+        conv,
+        profile.uid,
+        outgoing,
+        profile,
+        replySnapshot ? { replyTo: replySnapshot } : undefined
+      );
       playSound('message-sent');
-    } catch {
+    } catch (err) {
       setMessageText(outgoing);
-      showToast({ type: 'error', title: 'Failed to send message' });
+      setReplyingTo(replySnapshot);
+      showToast({
+        type: 'error',
+        title: 'Failed to send message',
+        description: formatUserFriendlyError(err, 'Please try again.'),
+      });
     } finally {
       setSending(false);
     }
@@ -424,6 +830,7 @@ function isOtherTypingInConv(conv: Conversation, myUid: string | undefined, nowM
               const other = getOtherParticipant(conv);
               const isSelected = selectedConv?.id === conv.id;
               const isTyping = isOtherTypingInConv(conv, profile?.uid, nowMs);
+              const preview = getConversationPreview(conv.lastMessageText);
               return (
                 <button
                   key={conv.id}
@@ -467,7 +874,7 @@ function isOtherTypingInConv(conv: Conversation, myUid: string | undefined, nowM
                             )
                           )}
                           <p className="text-xs text-ink-muted truncate">
-                            {conv.lastMessageText || `@${other.username}`}
+                            {preview || `@${other.username}`}
                           </p>
                         </div>
                       )}
@@ -540,20 +947,115 @@ function isOtherTypingInConv(conv: Conversation, myUid: string | undefined, nowM
                   const mine = msg.senderId === profile?.uid;
                   const isLatestSeen = msg.id === lastSeenMessageId;
                   const isLatestMine = msg.id === lastMyMessageId;
+                  const safeText = typeof msg.text === 'string' ? msg.text : '';
+                  const legacyReply =
+                    msg.messageType !== 'voice' && !msg.replyToMessageId
+                      ? parseLegacyReplyText(safeText)
+                      : null;
+                  const bodyText = legacyReply ? legacyReply.body : safeText;
+                  const isOldVoiceMsg =
+                    msg.messageType === 'voice' || isLegacyVoiceText(bodyText);
+                  const replySenderLabel =
+                    msg.replyToSenderId === profile?.uid
+                      ? 'You'
+                      : msg.replyToSenderName || activeOther.name;
+                  const legacyReplySenderLabel = legacyReply
+                    ? legacyReply.senderName === profile?.fullName ||
+                      legacyReply.senderName === profile?.username
+                      ? 'You'
+                      : legacyReply.senderName
+                    : '';
+
                   return (
-                    <div
+                    <SwipeableMessageRow
                       key={msg.id}
-                      className={`flex flex-col ${mine ? 'items-end' : 'items-start'}`}
+                      msgId={msg.id}
+                      mine={mine}
+                      highlighted={highlightedMsgId === msg.id}
+                      onReply={() => handleSelectReply(msg, activeOther.name)}
+                      registerNode={registerMessageNode}
                     >
                       <div
-                        className={`max-w-[78%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed break-words ${
-                          mine
-                            ? 'bg-accent-strong text-accent-fg font-medium'
-                            : 'bg-surface-2 border border-hairline text-ink-2'
+                        className={`flex items-center gap-1.5 max-w-full ${
+                          mine ? 'flex-row-reverse justify-start' : 'flex-row justify-start'
                         }`}
                       >
-                        {msg.text}
+                        <div
+                          className={`max-w-[78%] sm:max-w-[72%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed break-words ${
+                            mine
+                              ? 'bg-accent-strong text-accent-fg font-medium'
+                              : 'bg-surface-2 border border-hairline text-ink-2'
+                          }`}
+                        >
+                          {msg.replyToMessageId ? (
+                            <button
+                              type="button"
+                              onClick={() => scrollToMessage(msg.replyToMessageId!)}
+                              className={`w-full text-left rounded-xl px-2.5 py-1.5 mb-2 transition-colors ${
+                                mine
+                                  ? 'bg-black/15 hover:bg-black/20 text-accent-fg'
+                                  : 'bg-hover-tint hover:bg-surface-hover border border-hairline text-ink-2'
+                              }`}
+                            >
+                              <p className="text-[11px] font-semibold inline-flex items-center gap-1 max-w-full truncate">
+                                <Reply className="w-3 h-3 shrink-0 opacity-80" aria-hidden="true" />
+                                <span className="truncate">{replySenderLabel}</span>
+                              </p>
+                              <p
+                                className={`text-[11px] mt-0.5 truncate ${
+                                  mine ? 'text-accent-fg/80' : 'text-ink-muted'
+                                }`}
+                              >
+                                {msg.replyToText ||
+                                  (msg.replyToType === 'voice' ? 'Voice message' : '')}
+                              </p>
+                            </button>
+                          ) : legacyReply ? (
+                            <div
+                              className={`w-full text-left rounded-xl px-2.5 py-1.5 mb-2 ${
+                                mine
+                                  ? 'bg-black/15 text-accent-fg'
+                                  : 'bg-hover-tint border border-hairline text-ink-2'
+                              }`}
+                            >
+                              <p className="text-[11px] font-semibold inline-flex items-center gap-1 max-w-full truncate">
+                                <Reply className="w-3 h-3 shrink-0 opacity-80" aria-hidden="true" />
+                                <span className="truncate">{legacyReplySenderLabel}</span>
+                              </p>
+                              <p
+                                className={`text-[11px] mt-0.5 truncate ${
+                                  mine ? 'text-accent-fg/80' : 'text-ink-muted'
+                                }`}
+                              >
+                                {legacyReply.snippet}
+                              </p>
+                            </div>
+                          ) : null}
+
+                          {isOldVoiceMsg ? (
+                            <span
+                              className={`text-xs italic ${
+                                mine ? 'text-accent-fg/75' : 'text-ink-muted'
+                              }`}
+                            >
+                              Voice message
+                            </span>
+                          ) : (
+                            <span className="whitespace-pre-wrap">{bodyText}</span>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleSelectReply(msg, activeOther.name)}
+                          aria-label="Reply to message"
+                          title="Reply"
+                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-lg text-ink-subtle hover:text-ink-2 hover:bg-hover-tint transition-opacity shrink-0"
+                        >
+                          <Reply className="w-3.5 h-3.5" />
+                        </button>
                       </div>
+
                       <div className="mt-1 px-1 flex items-center gap-1.5 text-[10px] text-ink-subtle">
                         <span>
                           {msg.createdAt ? formatRelativeTime(msg.createdAt) : 'Sending...'}
@@ -586,7 +1088,7 @@ function isOtherTypingInConv(conv: Conversation, myUid: string | undefined, nowM
                           )
                         )}
                       </div>
-                    </div>
+                    </SwipeableMessageRow>
                   );
                 })
               )}
@@ -605,24 +1107,50 @@ function isOtherTypingInConv(conv: Conversation, myUid: string | undefined, nowM
               <div ref={bottomRef} />
             </div>
 
+            {replyingTo && (
+              <div className="px-4 py-2.5 border-t border-hairline bg-canvas-alt flex items-center justify-between gap-3">
+                <div className="min-w-0 flex items-start gap-2">
+                  <Reply className="w-3.5 h-3.5 text-accent-strong shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-ink-2 truncate">
+                      Replying to{' '}
+                      {replyingTo.senderId === profile?.uid ? 'You' : replyingTo.senderName}
+                    </p>
+                    <p className="text-[11px] text-ink-muted truncate">
+                      {replyingTo.text}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setReplyingTo(null)}
+                  aria-label="Cancel reply"
+                  className="p-1.5 rounded-lg text-ink-subtle hover:text-ink-2 hover:bg-hover-tint shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
             <form
               onSubmit={handleSend}
-              className="p-4 border-t border-hairline flex items-center gap-2.5 bg-surface-2"
+              className="p-3.5 sm:p-4 border-t border-hairline flex items-center gap-2 bg-surface-2"
             >
               <input
+                ref={inputRef}
                 type="text"
                 maxLength={1000}
                 value={messageText}
                 onChange={(e) => handleMessageInputChange(e.target.value)}
                 onBlur={() => clearMyTyping()}
                 placeholder={`Message @${activeOther.username}...`}
-                className="flex-1 rounded-xl bg-canvas-alt border border-hairline px-4 py-2.5 text-sm text-ink-2 placeholder:text-ink-subtle focus:outline-none focus:border-accent-strong"
+                className="flex-1 min-w-0 rounded-xl bg-canvas-alt border border-hairline px-4 py-2.5 text-sm text-ink-2 placeholder:text-ink-subtle focus:outline-none focus:border-accent-strong"
               />
               <button
                 type="submit"
                 disabled={sending || !messageText.trim()}
                 aria-label="Send message"
-                className="gold-gradient-btn px-4 py-2.5 rounded-xl flex items-center justify-center disabled:opacity-40"
+                className="gold-gradient-btn px-4 py-2.5 rounded-xl flex items-center justify-center disabled:opacity-40 shrink-0"
               >
                 <Send className="w-4 h-4" />
               </button>

@@ -14,6 +14,7 @@ import { Post, ReactionType } from '../types';
 import { computeNextReactionState } from '../utils/reactions';
 import { formatUserFriendlyError } from '../lib/firestoreError';
 import { useModalBackHandler } from '../lib/backNavigation';
+import { trackPostView } from '../services/analyticsService';
 import { PostCard } from './PostCard';
 
 interface PostDetailModalProps {
@@ -60,8 +61,12 @@ export function PostDetailModal({
 
     Promise.all([
       fetchPostById(postId),
-      activeUid ? getUserPostReactions(activeUid) : Promise.resolve(new Map<string, ReactionType>()),
-      activeUid ? getUserSavedPostIds(activeUid) : Promise.resolve(new Set<string>()),
+      activeUid
+        ? getUserPostReactions(activeUid).catch(() => new Map<string, ReactionType>())
+        : Promise.resolve(new Map<string, ReactionType>()),
+      activeUid
+        ? getUserSavedPostIds(activeUid).catch(() => new Set<string>())
+        : Promise.resolve(new Set<string>()),
     ])
       .then(([loaded, reactions, saves]) => {
         if (cancelled) return;
@@ -72,6 +77,7 @@ export function PostDetailModal({
           setPost(loaded);
           setUserReaction(reactions.get(loaded.id) || null);
           setIsSaved(saves.has(loaded.id));
+          trackPostView(loaded.id);
         }
       })
       .catch(() => {

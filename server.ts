@@ -21,6 +21,14 @@ const ALLOWED_MEDIA_MIME_TO_EXT: Record<string, string> = {
   'image/png': '.png',
   'image/webp': '.webp',
   'image/gif': '.gif',
+  'audio/webm': '.weba',
+  'audio/ogg': '.ogg',
+  'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/mpeg': '.mp3',
+  'audio/aac': '.aac',
+  'audio/wav': '.wav',
+  'audio/3gpp': '.3gp',
 };
 const EXT_TO_MEDIA_MIME: Record<string, string> = {
   '.mp4': 'video/mp4',
@@ -32,7 +40,15 @@ const EXT_TO_MEDIA_MIME: Record<string, string> = {
   '.png': 'image/png',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.weba': 'audio/webm',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.mp3': 'audio/mpeg',
+  '.aac': 'audio/aac',
+  '.wav': 'audio/wav',
+  '.3gp': 'audio/3gpp',
 };
+const MAX_AUDIO_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 function sanitizeBlobFilename(raw: unknown, prefix = ''): string {
   const str = typeof raw === 'string' ? raw : '';
@@ -113,7 +129,7 @@ async function startServer() {
       const resolved = resolveMediaUploadType(rawHeader, rawFilename);
       if (!resolved) {
         res.status(415).json({
-          error: 'Unsupported media format. Upload MP4, WebM, MOV, JPG, PNG, WebP, or GIF files.',
+          error: 'Unsupported media format.',
         });
         return;
       }
@@ -121,6 +137,10 @@ async function startServer() {
       const body = req.body;
       if (!Buffer.isBuffer(body) || body.length === 0) {
         res.status(400).json({ error: 'Uploaded file is empty.' });
+        return;
+      }
+      if (resolved.contentType.startsWith('audio/') && body.length > MAX_AUDIO_UPLOAD_BYTES) {
+        res.status(413).json({ error: 'Audio file exceeds the 5 MB limit.' });
         return;
       }
 

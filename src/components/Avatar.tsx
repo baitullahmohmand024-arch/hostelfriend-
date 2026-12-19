@@ -28,6 +28,8 @@ export function Avatar({ src, name, size = 'md', className = '' }: AvatarProps) 
       <img
         src={src}
         alt={name}
+        loading="lazy"
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setImgFailed(true)}
         className={`${SIZE_CLASSES[size]} rounded-full object-cover border border-hairline bg-surface-2 shrink-0 ${className}`}

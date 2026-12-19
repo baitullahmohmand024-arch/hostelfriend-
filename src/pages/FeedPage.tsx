@@ -33,6 +33,7 @@ import {
   toggleLikeStory,
 } from '../services/storyService';
 import { fetchDiscoverMembers } from '../services/userService';
+import { trackStoryView } from '../services/analyticsService';
 import { FeedComposer } from '../components/FeedComposer';
 import { PollCard } from '../components/PollCard';
 import { PostCard } from '../components/PostCard';
@@ -49,6 +50,27 @@ interface FeedPageProps {
   onOpenProfile: (userId: string) => void;
   onSearchHashtag: (tag: string) => void;
   onRequireAuth: () => void;
+}
+
+interface FeedSnapshotCache {
+  uid: string | null;
+  posts: Post[];
+  lastDoc: DocumentSnapshot | null;
+  hasMore: boolean;
+  stories: StoryItem[];
+  hasStories: boolean;
+  polls: Poll[];
+  suggestedMembers: UserProfile[];
+  userReactions: Map<string, ReactionType>;
+  savedIds: Set<string>;
+  updatedAt: number;
+}
+
+const FEED_CACHE_TTL_MS = 60_000;
+let feedCache: FeedSnapshotCache | null = null;
+
+function isDesktopRail(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches;
 }
 
 export function FeedPage({
@@ -68,22 +90,34 @@ export function FeedPage({
   } = useAuth();
   const { showToast } = useToast();
 
+  const activeUid = profile?.uid || null;
+  const cachedForUser = feedCache && feedCache.uid === activeUid ? feedCache : null;
+  const hasCachedPosts = Boolean(cachedForUser && cachedForUser.posts.length > 0);
+  const hasCachedStories = Boolean(feedCache?.hasStories);
+
   const [activeTab, setActiveTab] = useState<FeedTab>('for-you');
-  const [posts, setPosts] = useState<Post[]>([]);
-  const [lastDoc, setLastDoc] = useState<DocumentSnapshot | null>(null);
-  const [hasMore, setHasMore] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [posts, setPosts] = useState<Post[]>(() => cachedForUser?.posts || []);
+  const [lastDoc, setLastDoc] = useState<DocumentSnapshot | null>(
+    () => cachedForUser?.lastDoc || null
+  );
+  const [hasMore, setHasMore] = useState(() => cachedForUser?.hasMore || false);
+  const [loading, setLoading] = useState(() => !hasCachedPosts);
+  const [refreshing, setRefreshing] = useState(false);
   const [feedError, setFeedError] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [userReactions, setUserReactions] = useState<Map<string, ReactionType>>(
-    () => new Map()
+    () => cachedForUser?.userReactions || new Map()
   );
-  const [savedIds, setSavedIds] = useState<Set<string>>(new Set());
-  const [polls, setPolls] = useState<Poll[]>([]);
+  const [savedIds, setSavedIds] = useState<Set<string>>(
+    () => cachedForUser?.savedIds || new Set()
+  );
+  const [polls, setPolls] = useState<Poll[]>(() => feedCache?.polls || []);
   const [votedPollOptions, setVotedPollOptions] = useState<Map<string, number>>(() => new Map());
-  const [suggestedMembers, setSuggestedMembers] = useState<UserProfile[]>([]);
-  const [stories, setStories] = useState<StoryItem[]>([]);
-  const [storiesLoading, setStoriesLoading] = useState(true);
+  const [suggestedMembers, setSuggestedMembers] = useState<UserProfile[]>(
+    () => cachedForUser?.suggestedMembers || []
+  );
+  const [stories, setStories] = useState<StoryItem[]>(() => feedCache?.stories || []);
+  const [storiesLoading, setStoriesLoading] = useState(() => !hasCachedStories);
   const [viewedStoryIds, setViewedStoryIds] = useState<Set<string>>(() =>
     loadViewedStoryIds(profile?.uid)
   );
@@ -98,12 +132,52 @@ export function FeedPage({
   const fetchingFeedRef = useRef(false);
   const reactionBusyRef = useRef<Set<string>>(new Set());
   const storyLikeBusyRef = useRef<Set<string>>(new Set());
-  const activeUid = profile?.uid || null;
+  const activeUidRef = useRef<string | null>(activeUid);
+  const postsRef = useRef<Post[]>(posts);
+  const storiesRef = useRef<StoryItem[]>(stories);
+  const suggestedMembersRef = useRef<UserProfile[]>(suggestedMembers);
+  const prevUidRef = useRef<string | null>(activeUid);
 
+  activeUidRef.current = activeUid;
+  postsRef.current = posts;
+  storiesRef.current = stories;
+  suggestedMembersRef.current = suggestedMembers;
+
+  const blockedKey = (privateSettings?.blockedUserIds || []).join(',');
   const blockedSet = useMemo(
-    () => new Set(privateSettings?.blockedUserIds || []),
-    [privateSettings?.blockedUserIds]
+    () => new Set(blockedKey ? blockedKey.split(',') : []),
+    [blockedKey]
   );
+
+  // Keep in-memory snapshot warm so switching back to Feed is instant with zero flash
+  useEffect(() => {
+    if (loading && posts.length === 0) return;
+    feedCache = {
+      uid: activeUid,
+      posts,
+      lastDoc,
+      hasMore,
+      stories,
+      hasStories: !storiesLoading,
+      polls,
+      suggestedMembers,
+      userReactions,
+      savedIds,
+      updatedAt: feedCache?.uid === activeUid ? feedCache.updatedAt : Date.now(),
+    };
+  }, [
+    activeUid,
+    loading,
+    posts,
+    lastDoc,
+    hasMore,
+    stories,
+    storiesLoading,
+    polls,
+    suggestedMembers,
+    userReactions,
+    savedIds,
+  ]);
 
   const friendUidSet = useMemo(() => {
     const ids = new Set<string>(followingIds);
@@ -118,51 +192,121 @@ export function FeedPage({
     return ids;
   }, [followingIds, friendRequests, profile?.uid]);
 
-  const loadInitialFeed = useCallback(async () => {
-    if (fetchingFeedRef.current) return;
-    fetchingFeedRef.current = true;
-    setLoading(true);
-    setFeedError(null);
-    try {
-      const pagePromise = fetchPostsPage(null, 12);
-      const membersPromise = fetchDiscoverMembers(8);
-      const [page, members] = await Promise.all([pagePromise, membersPromise]);
+  const loadInitialFeed = useCallback(
+    async (force = false) => {
+      if (fetchingFeedRef.current) return;
 
-      setPosts(page.posts);
-      setLastDoc(page.lastDoc);
-      setHasMore(page.hasMore);
-      setSuggestedMembers(
-        members.filter((m) => m.uid !== activeUid && !blockedSet.has(m.uid)).slice(0, 5)
-      );
+      const uid = activeUid;
+      const cacheHit =
+        !force &&
+        feedCache &&
+        feedCache.uid === uid &&
+        feedCache.posts.length > 0 &&
+        Date.now() - feedCache.updatedAt < FEED_CACHE_TTL_MS;
 
-      if (activeUid) {
-        const [reactions, saves] = await Promise.all([
-          getUserPostReactions(activeUid),
-          getUserSavedPostIds(activeUid),
-        ]);
-        setUserReactions(reactions);
-        setSavedIds(saves);
+      if (cacheHit) {
+        setLoading(false);
+        return;
+      }
+
+      fetchingFeedRef.current = true;
+      const hasExisting = postsRef.current.length > 0;
+      if (hasExisting) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      setFeedError(null);
+
+      // Start posts, reactions, saves, and (desktop-only) Discover Members in parallel
+      const pagePromise = fetchPostsPage(null, 10);
+
+      if (uid) {
+        getUserPostReactions(uid)
+          .then((reactions) => {
+            if (activeUidRef.current === uid) setUserReactions(reactions);
+          })
+          .catch(() => {});
+        getUserSavedPostIds(uid)
+          .then((saves) => {
+            if (activeUidRef.current === uid) setSavedIds(saves);
+          })
+          .catch(() => {});
       } else {
         setUserReactions(new Map());
         setSavedIds(new Set());
       }
-    } catch (err) {
-      const message = formatUserFriendlyError(err, 'Could not load feed');
-      setFeedError(message);
-      showToast({
-        type: 'error',
-        title: 'Could not load feed',
-        description: message,
-      });
-    } finally {
-      fetchingFeedRef.current = false;
-      setLoading(false);
-    }
-  }, [activeUid, blockedSet, showToast]);
+
+      if (isDesktopRail() && (force || suggestedMembersRef.current.length === 0)) {
+        fetchDiscoverMembers(6)
+          .then((members) => {
+            if (activeUidRef.current !== uid) return;
+            const blocked = new Set(blockedKey ? blockedKey.split(',') : []);
+            setSuggestedMembers(
+              members.filter((m) => m.uid !== uid && !blocked.has(m.uid)).slice(0, 5)
+            );
+          })
+          .catch(() => {});
+      }
+
+      try {
+        const page = await pagePromise;
+        if (activeUidRef.current !== uid) return;
+        setPosts(page.posts);
+        setLastDoc(page.lastDoc);
+        setHasMore(page.hasMore);
+        if (feedCache && feedCache.uid === uid) {
+          feedCache.updatedAt = Date.now();
+        } else {
+          feedCache = {
+            uid,
+            posts: page.posts,
+            lastDoc: page.lastDoc,
+            hasMore: page.hasMore,
+            stories: storiesRef.current,
+            hasStories: !storiesLoading,
+            polls,
+            suggestedMembers: suggestedMembersRef.current,
+            userReactions,
+            savedIds,
+            updatedAt: Date.now(),
+          };
+        }
+      } catch (err) {
+        if (activeUidRef.current !== uid) return;
+        const message = formatUserFriendlyError(err, 'Could not load feed');
+        setFeedError(message);
+        if (!hasExisting) {
+          showToast({
+            type: 'error',
+            title: 'Could not load feed',
+            description: message,
+          });
+        }
+      } finally {
+        fetchingFeedRef.current = false;
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeUid, showToast]
+  );
 
   useEffect(() => {
-    void loadInitialFeed();
-  }, [loadInitialFeed]);
+    const switchedAccount = prevUidRef.current !== activeUid;
+    prevUidRef.current = activeUid;
+    if (switchedAccount) {
+      feedCache = null;
+    }
+    void loadInitialFeed(switchedAccount);
+  }, [activeUid, loadInitialFeed]);
+
+  // Keep desktop Discover Members list filtered when blocked accounts update without reloading feed
+  useEffect(() => {
+    if (!blockedKey) return;
+    setSuggestedMembers((prev) => prev.filter((m) => !blockedSet.has(m.uid)));
+  }, [blockedKey, blockedSet]);
 
   // Sync local viewed story state when active account changes
   useEffect(() => {
@@ -179,11 +323,13 @@ export function FeedPage({
 
   // Real-time 24h stories stream so uploaded stories appear immediately for all friends
   useEffect(() => {
-    setStoriesLoading(true);
+    if (!feedCache?.hasStories) {
+      setStoriesLoading(true);
+    }
     const fallbackTimer = window.setTimeout(() => {
       setStoriesLoading(false);
     }, 4500);
-    const unsub = subscribeActiveStories(50, (items) => {
+    const unsub = subscribeActiveStories(25, (items) => {
       window.clearTimeout(fallbackTimer);
       setStories(items);
       setStoriesLoading(false);
@@ -207,7 +353,7 @@ export function FeedPage({
   // Real-time Interactive Polls stream + current user's vote choices
   useEffect(() => {
     const unsub = subscribePolls(
-      30,
+      15,
       (items) => {
         setPolls(items);
       },
@@ -233,16 +379,17 @@ export function FeedPage({
 
   const handleMarkStoryViewed = useCallback(
     (storyId: string) => {
+      trackStoryView(storyId);
       setViewedStoryIds((prev) => {
         if (prev.has(storyId)) return prev;
         const next = new Set(prev);
         next.add(storyId);
-        const activeIds = new Set(stories.map((s) => s.id));
+        const activeIds = new Set(storiesRef.current.map((s) => s.id));
         saveViewedStoryIds(next, profile?.uid, activeIds);
         return next;
       });
     },
-    [profile?.uid, stories]
+    [profile?.uid]
   );
 
   const handleLoadMore = async () => {
@@ -499,8 +646,8 @@ export function FeedPage({
       );
       showToast({
         type: 'error',
-        title: 'Could not update story like',
-        description: formatUserFriendlyError(err),
+        title: "Couldn't save like",
+        description: formatUserFriendlyError(err, 'Please try again in a moment.'),
       });
     } finally {
       storyLikeBusyRef.current.delete(story.id);
@@ -834,31 +981,6 @@ export function FeedPage({
                 </button>
               )}
 
-              {/* Suggested hostel member quick avatars */}
-              {suggestedMembers
-                .filter((m) => !storyHighlights.some((h) => h.story.authorId === m.uid))
-                .map((member) => (
-                  <button
-                    key={member.uid}
-                    type="button"
-                    onClick={() => onOpenProfile(member.uid)}
-                    className="w-[74px] flex flex-col items-center gap-1.5 shrink-0 snap-start group text-center pt-0.5"
-                  >
-                    <div className="p-[2px] rounded-full bg-hairline-strong group-hover:bg-accent/60 transition-colors">
-                      <div className="w-[59px] h-[59px] rounded-full p-[2px] bg-canvas">
-                        <Avatar
-                          src={member.avatarUrl}
-                          name={member.fullName}
-                          size="md"
-                          className="w-full h-full"
-                        />
-                      </div>
-                    </div>
-                    <span className="w-full text-[11px] text-ink-muted group-hover:text-ink truncate transition-colors">
-                      {member.username || member.fullName.split(' ')[0]}
-                    </span>
-                  </button>
-                ))}
             </div>
           )}
         </section>
@@ -871,7 +993,7 @@ export function FeedPage({
                 prev.some((p) => p.id === createdPost.id) ? prev : [createdPost, ...prev]
               );
             } else {
-              void loadInitialFeed();
+              void loadInitialFeed(true);
             }
           }}
           onPollCreated={(createdPoll) => {
@@ -916,12 +1038,12 @@ export function FeedPage({
 
           <button
             type="button"
-            disabled={loading}
-            onClick={() => void loadInitialFeed()}
+            disabled={loading || refreshing}
+            onClick={() => void loadInitialFeed(true)}
             aria-label="Refresh feed"
             className="min-w-[44px] min-h-[44px] px-3 flex items-center justify-center gap-1.5 rounded-xl glass-btn text-accent shrink-0 disabled:opacity-60"
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-4 h-4 ${loading || refreshing ? 'animate-spin' : ''}`} />
             <span className="hidden sm:inline text-xs font-semibold">Refresh</span>
           </button>
         </div>
@@ -947,7 +1069,7 @@ export function FeedPage({
             <div className="pt-2">
               <button
                 type="button"
-                onClick={() => void loadInitialFeed()}
+                onClick={() => void loadInitialFeed(true)}
                 className="min-h-[44px] gold-gradient-btn px-5 py-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-2"
               >
                 <RefreshCw className="w-4 h-4" />
@@ -990,33 +1112,35 @@ export function FeedPage({
           <div className="space-y-5">
             {displayedFeedItems.map((item) =>
               item.kind === 'poll' ? (
-                <PollCard
-                  key={`poll-${item.data.id}`}
-                  poll={item.data}
-                  currentUser={profile}
-                  isAdmin={isAdmin}
-                  userVotedIndex={votedPollOptions.get(item.data.id)}
-                  onVote={handleVotePoll}
-                  onDeletePoll={handleDeletePoll}
-                  onOpenProfile={onOpenProfile}
-                  onRequireAuth={onRequireAuth}
-                />
+                <div key={`poll-${item.data.id}`} className="hf-feed-item">
+                  <PollCard
+                    poll={item.data}
+                    currentUser={profile}
+                    isAdmin={isAdmin}
+                    userVotedIndex={votedPollOptions.get(item.data.id)}
+                    onVote={handleVotePoll}
+                    onDeletePoll={handleDeletePoll}
+                    onOpenProfile={onOpenProfile}
+                    onRequireAuth={onRequireAuth}
+                  />
+                </div>
               ) : (
-                <PostCard
-                  key={item.data.id}
-                  variant="feed"
-                  post={item.data}
-                  currentUser={profile}
-                  isAdmin={isAdmin}
-                  userReaction={userReactions.get(item.data.id) || null}
-                  isSaved={savedIds.has(item.data.id)}
-                  onSelectReaction={handleSelectReaction}
-                  onToggleSave={handleToggleSave}
-                  onDeletePost={handleDeletePost}
-                  onOpenProfile={onOpenProfile}
-                  onSearchHashtag={onSearchHashtag}
-                  onRequireAuth={onRequireAuth}
-                />
+                <div key={item.data.id} className="hf-feed-item">
+                  <PostCard
+                    variant="feed"
+                    post={item.data}
+                    currentUser={profile}
+                    isAdmin={isAdmin}
+                    userReaction={userReactions.get(item.data.id) || null}
+                    isSaved={savedIds.has(item.data.id)}
+                    onSelectReaction={handleSelectReaction}
+                    onToggleSave={handleToggleSave}
+                    onDeletePost={handleDeletePost}
+                    onOpenProfile={onOpenProfile}
+                    onSearchHashtag={onSearchHashtag}
+                    onRequireAuth={onRequireAuth}
+                  />
+                </div>
               )
             )}
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { App as CapApp } from '@capacitor/app';
 import { Compass, Film, LogIn, TrendingUp } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -18,23 +18,45 @@ import {
   buildNotificationActionUrl,
   normalizeNotificationType,
 } from './services/notificationService';
+import { trackPageView } from './services/analyticsService';
 import { getUserProfile } from './services/userService';
 import { AppView, NotificationItem, UserProfile } from './types';
 import { Layout } from './components/Layout';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { PostDetailModal } from './components/PostDetailModal';
 import { LandingPage } from './pages/LandingPage';
 import { AuthPage } from './pages/AuthPage';
 import { FeedPage } from './pages/FeedPage';
-import { ExplorePage } from './pages/ExplorePage';
-import { TrendsPage } from './pages/TrendsPage';
-import { MomentsPage } from './pages/MomentsPage';
-import { CreatePostPage } from './pages/CreatePostPage';
-import { ProfilePage } from './pages/ProfilePage';
-import { NotificationsPage } from './pages/NotificationsPage';
-import { MessagesPage } from './pages/MessagesPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { AdminPage } from './pages/AdminPage';
+
+const ExplorePage = lazy(() =>
+  import('./pages/ExplorePage').then((m) => ({ default: m.ExplorePage }))
+);
+const TrendsPage = lazy(() =>
+  import('./pages/TrendsPage').then((m) => ({ default: m.TrendsPage }))
+);
+const MomentsPage = lazy(() =>
+  import('./pages/MomentsPage').then((m) => ({ default: m.MomentsPage }))
+);
+const CreatePostPage = lazy(() =>
+  import('./pages/CreatePostPage').then((m) => ({ default: m.CreatePostPage }))
+);
+const ProfilePage = lazy(() =>
+  import('./pages/ProfilePage').then((m) => ({ default: m.ProfilePage }))
+);
+const NotificationsPage = lazy(() =>
+  import('./pages/NotificationsPage').then((m) => ({ default: m.NotificationsPage }))
+);
+const MessagesPage = lazy(() =>
+  import('./pages/MessagesPage').then((m) => ({ default: m.MessagesPage }))
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+);
+const AdminPage = lazy(() =>
+  import('./pages/AdminPage').then((m) => ({ default: m.AdminPage }))
+);
+const PostDetailModal = lazy(() =>
+  import('./components/PostDetailModal').then((m) => ({ default: m.PostDetailModal }))
+);
 
 interface RouteSnapshot {
   view: AppView;
@@ -149,6 +171,11 @@ function HostelverseRouter() {
   viewRef.current = view;
   profileRef.current = profile;
   authBlockedRef.current = Boolean(firebaseUser && (needsVerification || needsOnboarding));
+
+  useEffect(() => {
+    if (!authReady) return;
+    trackPageView(view);
+  }, [authReady, view, profile?.uid]);
 
   const applyRouteSnapshot = useCallback(
     (snap: RouteSnapshot, historyMode: 'push' | 'replace' | 'none' = 'push') => {
@@ -810,34 +837,36 @@ function HostelverseRouter() {
 
         <main className="max-w-6xl mx-auto px-3.5 sm:px-6 py-6 sm:py-8 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:pb-12">
           <div key={view} className="hf-page-enter">
-            {view === 'moments' ? (
-              <MomentsPage
-                onOpenProfile={openMemberProfile}
-                onNavigateCreate={() => requireAuth('signup')}
-                onRequireAuth={() => requireAuth('login')}
-              />
-            ) : view === 'trends' ? (
-              <TrendsPage
-                onSearchHashtag={openHashtagExplore}
-                onNavigateCreate={() => requireAuth('signup')}
-              />
-            ) : view === 'profile' && profileUserId ? (
-              <ProfilePage
-                targetUserId={profileUserId}
-                onOpenProfile={openMemberProfile}
-                onMessageUser={openMessageWithUser}
-                onSearchHashtag={openHashtagExplore}
-                onRequireAuth={() => requireAuth('login')}
-              />
-            ) : (
-              <ExplorePage
-                initialHashtag={exploreTag}
-                initialQuery={exploreQuery}
-                onOpenProfile={openMemberProfile}
-                onRequireAuth={() => requireAuth('login')}
-                onOpenTrends={() => handleNavigate('trends')}
-              />
-            )}
+            <Suspense fallback={<div className="min-h-[35vh]" aria-hidden="true" />}>
+              {view === 'moments' ? (
+                <MomentsPage
+                  onOpenProfile={openMemberProfile}
+                  onNavigateCreate={() => requireAuth('signup')}
+                  onRequireAuth={() => requireAuth('login')}
+                />
+              ) : view === 'trends' ? (
+                <TrendsPage
+                  onSearchHashtag={openHashtagExplore}
+                  onNavigateCreate={() => requireAuth('signup')}
+                />
+              ) : view === 'profile' && profileUserId ? (
+                <ProfilePage
+                  targetUserId={profileUserId}
+                  onOpenProfile={openMemberProfile}
+                  onMessageUser={openMessageWithUser}
+                  onSearchHashtag={openHashtagExplore}
+                  onRequireAuth={() => requireAuth('login')}
+                />
+              ) : (
+                <ExplorePage
+                  initialHashtag={exploreTag}
+                  initialQuery={exploreQuery}
+                  onOpenProfile={openMemberProfile}
+                  onRequireAuth={() => requireAuth('login')}
+                  onOpenTrends={() => handleNavigate('trends')}
+                />
+              )}
+            </Suspense>
           </div>
         </main>
 
@@ -913,102 +942,114 @@ function HostelverseRouter() {
         applyRouteSnapshot({ view: 'landing' }, 'replace');
       }}
     >
-      {view === 'feed' && (
-        <FeedPage
-          onNavigateCreate={() => handleNavigate('create')}
-          onNavigateExplore={() => handleNavigate('explore')}
-          onOpenProfile={openMemberProfile}
-          onSearchHashtag={openHashtagExplore}
-          onRequireAuth={() => requireAuth('login')}
-        />
-      )}
+      <Suspense fallback={<div className="min-h-[35vh]" aria-hidden="true" />}>
+        {view === 'feed' && (
+          <FeedPage
+            onNavigateCreate={() => handleNavigate('create')}
+            onNavigateExplore={() => handleNavigate('explore')}
+            onOpenProfile={openMemberProfile}
+            onSearchHashtag={openHashtagExplore}
+            onRequireAuth={() => requireAuth('login')}
+          />
+        )}
 
-      {view === 'explore' && (
-        <ExplorePage
-          initialHashtag={exploreTag}
-          initialQuery={exploreQuery}
-          onOpenProfile={openMemberProfile}
-          onRequireAuth={() => requireAuth('login')}
-          onOpenTrends={() => handleNavigate('trends')}
-        />
-      )}
+        {view === 'explore' && (
+          <ExplorePage
+            initialHashtag={exploreTag}
+            initialQuery={exploreQuery}
+            onOpenProfile={openMemberProfile}
+            onRequireAuth={() => requireAuth('login')}
+            onOpenTrends={() => handleNavigate('trends')}
+          />
+        )}
 
-      {view === 'trends' && (
-        <TrendsPage
-          onSearchHashtag={openHashtagExplore}
-          onNavigateCreate={() => handleNavigate('create')}
-        />
-      )}
+        {view === 'trends' && (
+          <TrendsPage
+            onSearchHashtag={openHashtagExplore}
+            onNavigateCreate={() => handleNavigate('create')}
+          />
+        )}
 
-      {view === 'moments' && (
-        <MomentsPage
-          onOpenProfile={openMemberProfile}
-          onNavigateCreate={() => handleNavigate('create')}
-          onRequireAuth={() => requireAuth('login')}
-          onSearchHashtag={openHashtagExplore}
-        />
-      )}
+        {view === 'moments' && (
+          <MomentsPage
+            onOpenProfile={openMemberProfile}
+            onNavigateCreate={() => handleNavigate('create')}
+            onRequireAuth={() => requireAuth('login')}
+            onSearchHashtag={openHashtagExplore}
+          />
+        )}
 
-      {view === 'create' && (
-        <CreatePostPage
-          onPublished={() => handleNavigate('feed')}
-          onCancel={() => handleNavigate('feed')}
-        />
-      )}
+        {view === 'create' && (
+          <CreatePostPage
+            onPublished={() => handleNavigate('feed')}
+            onCancel={() => handleNavigate('feed')}
+          />
+        )}
 
-      {view === 'profile' && (
-        <ProfilePage
-          targetUserId={profileUserId || profile.uid}
-          onOpenProfile={openMemberProfile}
-          onMessageUser={openMessageWithUser}
-          onSearchHashtag={openHashtagExplore}
-          onNavigateSettings={() => handleNavigate('settings')}
-          onOpenPost={(postId) => {
-            setDetailCommentId(undefined);
-            setDetailPostId(postId);
-          }}
-          onRequireAuth={() => requireAuth('login')}
-        />
-      )}
+        {view === 'profile' && (
+          <ProfilePage
+            targetUserId={profileUserId || profile.uid}
+            onOpenProfile={openMemberProfile}
+            onMessageUser={openMessageWithUser}
+            onSearchHashtag={openHashtagExplore}
+            onNavigateSettings={() => handleNavigate('settings')}
+            onOpenPost={(postId) => {
+              setDetailCommentId(undefined);
+              setDetailPostId(postId);
+            }}
+            onRequireAuth={() => requireAuth('login')}
+          />
+        )}
 
-      {view === 'notifications' && (
-        <NotificationsPage
-          initialTab={notificationsInitialTab}
-          onOpenProfile={openMemberProfile}
-          onOpenNotification={(item) => {
-            void handleOpenNotificationDestination(item);
-          }}
-        />
-      )}
+        {view === 'notifications' && (
+          <NotificationsPage
+            initialTab={notificationsInitialTab}
+            onOpenProfile={openMemberProfile}
+            onOpenNotification={(item) => {
+              void handleOpenNotificationDestination(item);
+            }}
+          />
+        )}
 
-      {view === 'messages' && (
-        <MessagesPage
-          initialTargetUser={messageTargetUser}
-          initialConversationId={initialConversationId}
-          onClearInitialTarget={() => setMessageTargetUser(null)}
-          onClearInitialConversation={() => setInitialConversationId(null)}
-          onOpenProfile={openMemberProfile}
-        />
-      )}
+        {view === 'messages' && (
+          <MessagesPage
+            initialTargetUser={messageTargetUser}
+            initialConversationId={initialConversationId}
+            onClearInitialTarget={() => setMessageTargetUser(null)}
+            onClearInitialConversation={() => setInitialConversationId(null)}
+            onOpenProfile={openMemberProfile}
+          />
+        )}
 
-      {view === 'settings' && (
-        <SettingsPage onLoggedOut={() => applyRouteSnapshot({ view: 'landing' }, 'replace')} />
-      )}
+        {view === 'settings' && (
+          <SettingsPage onLoggedOut={() => applyRouteSnapshot({ view: 'landing' }, 'replace')} />
+        )}
 
-      {view === 'admin' && <AdminPage />}
+        {view === 'admin' && (
+          <AdminPage
+            onOpenPost={(postId, commentId) => {
+              setDetailCommentId(commentId);
+              setDetailPostId(postId);
+            }}
+            onOpenProfile={openMemberProfile}
+          />
+        )}
 
-      <PostDetailModal
-        postId={detailPostId}
-        highlightCommentId={detailCommentId}
-        openCommentsByDefault={Boolean(detailCommentId) || Boolean(detailPostId)}
-        onClose={() => {
-          setDetailPostId(null);
-          setDetailCommentId(undefined);
-        }}
-        onOpenProfile={openMemberProfile}
-        onSearchHashtag={openHashtagExplore}
-        onRequireAuth={() => requireAuth('login')}
-      />
+        {detailPostId && (
+          <PostDetailModal
+            postId={detailPostId}
+            highlightCommentId={detailCommentId}
+            openCommentsByDefault={Boolean(detailCommentId) || Boolean(detailPostId)}
+            onClose={() => {
+              setDetailPostId(null);
+              setDetailCommentId(undefined);
+            }}
+            onOpenProfile={openMemberProfile}
+            onSearchHashtag={openHashtagExplore}
+            onRequireAuth={() => requireAuth('login')}
+          />
+        )}
+      </Suspense>
     </Layout>
   );
 }

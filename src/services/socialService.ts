@@ -17,13 +17,20 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
-import { handleFirestoreError, OperationType } from '../lib/firestoreError';
+import {
+  handleFirestoreError,
+  isPermissionDeniedError,
+  OperationType,
+} from '../lib/firestoreError';
 import {
   ChatMessage,
+  CommentItem,
   Conversation,
   ModerationReport,
   NotificationItem,
   PlatformSettings,
+  Poll,
+  Post,
   UserProfile,
 } from '../types';
 import { getConversationId } from '../utils/formatters';
@@ -46,7 +53,7 @@ export function subscribeNotifications(
   return onSnapshot(
     q,
     (snapshot) => {
-      const items = snapshot.docs.map((d) => d.data() as NotificationItem);
+      const items = snapshot.docs.map((d) => ({ ...(d.data() as NotificationItem), id: d.id }));
       items.sort((a, b) => getPendingSafeMillis(b.createdAt) - getPendingSafeMillis(a.createdAt));
       callback(items);
     },
@@ -65,11 +72,15 @@ export function subscribeConversations(
   callback: (items: Conversation[]) => void,
   onError?: (error: unknown) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'conversations'), where('participantIds', 'array-contains', uid));
+  const q = query(
+    collection(db, 'conversations'),
+    where('participantIds', 'array-contains', uid),
+    limit(50)
+  );
   return onSnapshot(
     q,
     (snapshot) => {
-      const items = snapshot.docs.map((d) => d.data() as Conversation);
+      const items = snapshot.docs.map((d) => ({ ...(d.data() as Conversation), id: d.id }));
       items.sort(
         (a, b) => getPendingSafeMillis(b.lastMessageAt) - getPendingSafeMillis(a.lastMessageAt)
       );
@@ -92,7 +103,7 @@ export async function getOrCreateConversation(
   try {
     const existingSnap = await getDoc(convRef);
     if (existingSnap.exists()) {
-      return existingSnap.data() as Conversation;
+      return { ...(existingSnap.data() as Conversation), id: existingSnap.id };
     }
 
     const [a, b] = [me, other].sort((x, y) => x.uid.localeCompare(y.uid));
@@ -118,7 +129,7 @@ export async function getOrCreateConversation(
 
     await setDoc(convRef, payload);
     const createdSnap = await getDoc(convRef);
-    return createdSnap.data() as Conversation;
+    return { ...(createdSnap.data() as Conversation), id: createdSnap.id };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `conversations/${convId}`);
   }
@@ -137,7 +148,7 @@ export function subscribeMessages(
   return onSnapshot(
     q,
     (snapshot) => {
-      const msgs = snapshot.docs.map((d) => d.data() as ChatMessage);
+      const msgs = snapshot.docs.map((d) => ({ ...(d.data() as ChatMessage), id: d.id }));
       msgs.sort((a, b) => getPendingSafeMillis(a.createdAt) - getPendingSafeMillis(b.createdAt));
       callback(msgs);
     },
@@ -148,11 +159,26 @@ export function subscribeMessages(
   );
 }
 
+let replyFieldsBlockedByRules = false;
+let readAtBlockedByRules = false;
+
+export interface SendMessageReplyTarget {
+  id: string;
+  senderId: string;
+  senderName: string;
+  text: string;
+}
+
+export interface SendMessageOptions {
+  replyTo?: SendMessageReplyTarget | null;
+}
+
 export async function sendMessage(
   conversation: Conversation,
   senderId: string,
   text: string,
-  senderProfile?: UserProfile
+  senderProfile?: UserProfile,
+  options?: SendMessageOptions
 ): Promise<void> {
   const clean = text.trim().slice(0, 1000);
   if (!clean) return;
@@ -163,9 +189,9 @@ export async function sendMessage(
 
   const msgRef = doc(collection(db, 'conversations', conversation.id, 'messages'));
   const convRef = doc(db, 'conversations', conversation.id);
-  const batch = writeBatch(db);
 
-  batch.set(msgRef, {
+  // Keep plain text messages (without reply) on the exact original 8 fields for compatibility
+  const basePayload: Record<string, unknown> = {
     id: msgRef.id,
     conversationId: conversation.id,
     participantIds: conversation.participantIds,
@@ -174,24 +200,74 @@ export async function sendMessage(
     text: clean,
     isRead: false,
     createdAt: serverTimestamp(),
-  });
+  };
 
-  batch.update(convRef, {
-    lastMessageText: clean.slice(0, 500),
-    lastMessageSenderId: senderId,
-    lastMessageAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-    ...(recipientIsA ? { unreadByA: increment(1) } : { unreadByB: increment(1) }),
-  });
+  const buildLegacyReplyPayload = (reply: SendMessageReplyTarget): Record<string, unknown> => {
+    const replyName =
+      (reply.senderName || 'Member').replace(/[\r\n:"]/g, ' ').trim().slice(0, 48) || 'Member';
+    const snippet = (reply.text || 'Message')
+      .replace(/[\r\n"]+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    const prefix = `↩ ${replyName}: "${snippet}"\n`;
+    const remaining = Math.max(1, 1000 - prefix.length);
+    return {
+      ...basePayload,
+      text: `${prefix}${clean.slice(0, remaining)}`,
+      createdAt: serverTimestamp(),
+    };
+  };
+
+  const commitWrite = async (payload: Record<string, unknown>) => {
+    const batch = writeBatch(db);
+    batch.set(msgRef, payload);
+    batch.update(convRef, {
+      lastMessageText: clean.slice(0, 500),
+      lastMessageSenderId: senderId,
+      lastMessageAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      ...(recipientIsA ? { unreadByA: increment(1) } : { unreadByB: increment(1) }),
+    });
+    await batch.commit();
+  };
+
+  const reply = options?.replyTo || null;
+  let initialPayload: Record<string, unknown> = { ...basePayload };
+
+  if (reply) {
+    if (replyFieldsBlockedByRules) {
+      initialPayload = buildLegacyReplyPayload(reply);
+    } else {
+      initialPayload.replyToMessageId = reply.id;
+      initialPayload.replyToSenderId = reply.senderId;
+      initialPayload.replyToSenderName = (reply.senderName || 'Member').trim().slice(0, 64);
+      initialPayload.replyToText = reply.text.trim().slice(0, 200);
+      initialPayload.replyToType = 'text';
+    }
+  }
 
   try {
-    await batch.commit();
+    await commitWrite(initialPayload);
   } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.WRITE,
-      `conversations/${conversation.id}/messages/${msgRef.id}`
-    );
+    if (reply && !replyFieldsBlockedByRules && isPermissionDeniedError(error)) {
+      // Retry text replies with the exact 8-field legacy schema when live rules do not allow replyTo* fields yet
+      try {
+        await commitWrite(buildLegacyReplyPayload(reply));
+        replyFieldsBlockedByRules = true;
+      } catch (legacyError) {
+        handleFirestoreError(
+          legacyError,
+          OperationType.WRITE,
+          `conversations/${conversation.id}/messages/${msgRef.id}`
+        );
+      }
+    } else {
+      handleFirestoreError(
+        error,
+        OperationType.WRITE,
+        `conversations/${conversation.id}/messages/${msgRef.id}`
+      );
+    }
   }
 
   // Create recipient in-app notification for real-time bell & push routing
@@ -237,38 +313,100 @@ export async function markConversationRead(
   myUid: string,
   messages: ChatMessage[] = []
 ): Promise<void> {
+  if (!conversation?.id || !myUid) return;
   const isA = conversation.participantAId === myUid;
-  const unreadCount = isA ? conversation.unreadByA : conversation.unreadByB;
-  const unreadMsgs = messages.filter((m) => m.recipientId === myUid && !m.isRead);
+  const unreadCount = Number(isA ? conversation.unreadByA : conversation.unreadByB) || 0;
+  const unreadMsgs = messages.filter((m) => m?.id && m.recipientId === myUid && !m.isRead);
 
   if (unreadCount <= 0 && unreadMsgs.length === 0) return;
 
+  const convRef = doc(db, 'conversations', conversation.id);
+  const unreadResetPayload = {
+    ...(isA ? { unreadByA: 0 } : { unreadByB: 0 }),
+    updatedAt: serverTimestamp(),
+  };
+
+  const commitSlice = async (
+    slice: ChatMessage[],
+    clearConvUnread: boolean,
+    includeReadAt: boolean
+  ) => {
+    const batch = writeBatch(db);
+    for (const msg of slice) {
+      batch.update(
+        doc(db, 'conversations', conversation.id, 'messages', msg.id),
+        includeReadAt ? { isRead: true, readAt: serverTimestamp() } : { isRead: true }
+      );
+    }
+    if (clearConvUnread) {
+      batch.update(convRef, unreadResetPayload);
+    }
+    await batch.commit();
+  };
+
   try {
     if (unreadMsgs.length === 0) {
-      await updateDoc(doc(db, 'conversations', conversation.id), {
-        ...(isA ? { unreadByA: 0 } : { unreadByB: 0 }),
-        updatedAt: serverTimestamp(),
-      });
+      await updateDoc(convRef, unreadResetPayload);
       return;
     }
 
     const chunkSize = 400;
+    let firstUnresolvedPermissionError: unknown = null;
+
     for (let i = 0; i < unreadMsgs.length; i += chunkSize) {
       const slice = unreadMsgs.slice(i, i + chunkSize);
-      const batch = writeBatch(db);
-      for (const msg of slice) {
-        batch.update(doc(db, 'conversations', conversation.id, 'messages', msg.id), {
-          isRead: true,
-          readAt: serverTimestamp(),
-        });
+      const shouldClearUnread = i === 0 && unreadCount > 0;
+
+      const commitLegacyFallback = async () => {
+        try {
+          await commitSlice(slice, shouldClearUnread, false);
+          readAtBlockedByRules = true;
+        } catch (legacyError) {
+          if (!isPermissionDeniedError(legacyError)) {
+            throw legacyError;
+          }
+          // Decouple conversation unread reset and individual message updates so one rejected doc does not block the thread
+          if (shouldClearUnread) {
+            try {
+              await updateDoc(convRef, unreadResetPayload);
+            } catch (convErr) {
+              if (!firstUnresolvedPermissionError) firstUnresolvedPermissionError = convErr;
+            }
+          }
+          const results = await Promise.allSettled(
+            slice.map((msg) =>
+              updateDoc(doc(db, 'conversations', conversation.id, 'messages', msg.id), {
+                isRead: true,
+              })
+            )
+          );
+          const rejected = results.find(
+            (r): r is PromiseRejectedResult => r.status === 'rejected'
+          );
+          if (rejected && !firstUnresolvedPermissionError) {
+            firstUnresolvedPermissionError = rejected.reason;
+          }
+        }
+      };
+
+      if (readAtBlockedByRules) {
+        await commitLegacyFallback();
+        continue;
       }
-      if (i === 0 && unreadCount > 0) {
-        batch.update(doc(db, 'conversations', conversation.id), {
-          ...(isA ? { unreadByA: 0 } : { unreadByB: 0 }),
-          updatedAt: serverTimestamp(),
-        });
+
+      try {
+        await commitSlice(slice, shouldClearUnread, true);
+      } catch (error) {
+        if (!isPermissionDeniedError(error)) {
+          throw error;
+        }
+        // Retry with isRead-only for compatibility with older live rules that do not allow readAt yet
+        await commitLegacyFallback();
       }
-      await batch.commit();
+    }
+
+    if (firstUnresolvedPermissionError) {
+      throw firstUnresolvedPermissionError;
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `conversations/${conversation.id}`);
@@ -329,10 +467,112 @@ export async function fetchAllReports(): Promise<ModerationReport[]> {
   try {
     const q = query(collection(db, 'reports'), orderBy('createdAt', 'desc'), limit(100));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as ModerationReport);
+    return snap.docs.map((d) => ({ ...(d.data() as ModerationReport), id: d.id }));
   } catch (error) {
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code || '')
+        : '';
+    if (code === 'failed-precondition') {
+      try {
+        const fallbackSnap = await getDocs(query(collection(db, 'reports'), limit(100)));
+        return fallbackSnap.docs
+          .map((d) => ({ ...(d.data() as ModerationReport), id: d.id }))
+          .sort((a, b) => getPendingSafeMillis(b.createdAt) - getPendingSafeMillis(a.createdAt));
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.LIST, 'reports');
+      }
+    }
     handleFirestoreError(error, OperationType.LIST, 'reports');
   }
+}
+
+export interface ReportTargetBundle {
+  posts: Record<string, Post | null>;
+  polls: Record<string, Poll | null>;
+  comments: Record<string, CommentItem | null>;
+  users: Record<string, UserProfile | null>;
+}
+
+export async function fetchReportTargets(reports: ModerationReport[]): Promise<ReportTargetBundle> {
+  const postIds = new Set<string>();
+  const commentIds = new Set<string>();
+  const userIds = new Set<string>();
+
+  for (const report of reports) {
+    if (report.reporterId) userIds.add(report.reporterId);
+    if (report.targetAuthorId) userIds.add(report.targetAuthorId);
+    if (report.targetType === 'post' && report.targetId) {
+      postIds.add(report.targetId);
+    } else if (report.targetType === 'comment' && report.targetId) {
+      commentIds.add(report.targetId);
+    } else if (report.targetType === 'user' && report.targetId) {
+      userIds.add(report.targetId);
+    }
+  }
+
+  const posts: Record<string, Post | null> = {};
+  const polls: Record<string, Poll | null> = {};
+  const comments: Record<string, CommentItem | null> = {};
+  const users: Record<string, UserProfile | null> = {};
+
+  const tasks: Promise<void>[] = [];
+
+  for (const postId of postIds) {
+    tasks.push(
+      getDoc(doc(db, 'posts', postId))
+        .then(async (snap) => {
+          if (snap.exists()) {
+            posts[postId] = { ...(snap.data() as Post), id: snap.id };
+            polls[postId] = null;
+            return;
+          }
+          posts[postId] = null;
+          // Legacy or poll reports may target /polls/{id}
+          try {
+            const pollSnap = await getDoc(doc(db, 'polls', postId));
+            polls[postId] = pollSnap.exists()
+              ? { ...(pollSnap.data() as Poll), id: pollSnap.id }
+              : null;
+          } catch {
+            polls[postId] = null;
+          }
+        })
+        .catch(() => {
+          posts[postId] = null;
+          polls[postId] = null;
+        })
+    );
+  }
+
+  for (const commentId of commentIds) {
+    tasks.push(
+      getDoc(doc(db, 'comments', commentId))
+        .then((snap) => {
+          comments[commentId] = snap.exists()
+            ? { ...(snap.data() as CommentItem), id: snap.id }
+            : null;
+        })
+        .catch(() => {
+          comments[commentId] = null;
+        })
+    );
+  }
+
+  for (const uid of userIds) {
+    tasks.push(
+      getDoc(doc(db, 'users', uid))
+        .then((snap) => {
+          users[uid] = snap.exists() ? { ...(snap.data() as UserProfile), uid: snap.id } : null;
+        })
+        .catch(() => {
+          users[uid] = null;
+        })
+    );
+  }
+
+  await Promise.allSettled(tasks);
+  return { posts, polls, comments, users };
 }
 
 export async function updateReportStatus(
@@ -356,6 +596,14 @@ export async function adminDeletePostById(postId: string): Promise<void> {
     await deleteDoc(doc(db, 'posts', postId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `posts/${postId}`);
+  }
+}
+
+export async function adminDeletePollById(pollId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'polls', pollId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `polls/${pollId}`);
   }
 }
 
@@ -409,7 +657,9 @@ export async function savePlatformSettings(
   }
 }
 
-export async function fetchAdminActivityOverview(): Promise<{
+export async function fetchAdminActivityOverview(options?: {
+  skipReports?: boolean;
+}): Promise<{
   users: UserProfile[];
   totalPostsSampled: number;
   openReports: number;
@@ -418,10 +668,14 @@ export async function fetchAdminActivityOverview(): Promise<{
     const [usersSnap, postsSnap, reportsSnap] = await Promise.all([
       getDocs(query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(50))),
       getDocs(query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(50))),
-      getDocs(query(collection(db, 'reports'), orderBy('createdAt', 'desc'), limit(50))),
+      options?.skipReports
+        ? Promise.resolve(null)
+        : getDocs(query(collection(db, 'reports'), orderBy('createdAt', 'desc'), limit(50))),
     ]);
     const users = usersSnap.docs.map((d) => d.data() as UserProfile);
-    const openReports = reportsSnap.docs.filter((d) => d.data().status === 'open').length;
+    const openReports = reportsSnap
+      ? reportsSnap.docs.filter((d) => d.data().status === 'open').length
+      : 0;
     return {
       users,
       totalPostsSampled: postsSnap.size,
